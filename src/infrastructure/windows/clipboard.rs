@@ -26,6 +26,12 @@ use windows::core::w;
 use crate::event::{AppEvent, EventSender};
 
 static SENDER: OnceLock<Mutex<EventSender>> = OnceLock::new();
+static WAKER: OnceLock<cpui::Waker> = OnceLock::new();
+
+/// 图形界面在事件循环里设置；控制台模式和自检不设置。
+pub fn set_waker(waker: cpui::Waker) {
+    let _ = WAKER.set(waker);
+}
 
 const MAX_OPEN_ATTEMPTS: u32 = 5;
 const RETRY_DELAY: Duration = Duration::from_millis(20);
@@ -92,6 +98,9 @@ fn notify(event: AppEvent) {
         if let Ok(sender) = sender.lock() {
             let _ = sender.send(event);
         }
+    }
+    if let Some(waker) = WAKER.get() {
+        waker.wake();
     }
 }
 

@@ -43,6 +43,53 @@ impl Session {
         })
     }
 
+    pub fn list(&self, limit: u32) -> Result<Vec<HistoryItem>, String> {
+        match self.call(|reply| Command::List { limit, reply })? {
+            Reply::Items(items) => Ok(items),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<HistoryItem>, String> {
+        match self.call(|reply| Command::Search {
+            query: query.to_string(),
+            limit,
+            reply,
+        })? {
+            Reply::Items(items) => Ok(items),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn set_pinned(&self, id: i64, pinned: bool) -> Result<usize, String> {
+        match self.call(|reply| Command::SetPinned { id, pinned, reply })? {
+            Reply::Done { affected } => Ok(affected),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn delete(&self, id: i64) -> Result<usize, String> {
+        match self.call(|reply| Command::Delete { id, reply })? {
+            Reply::Done { affected } => Ok(affected),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn clear(&self, include_pinned: bool) -> Result<usize, String> {
+        match self.call(|reply| Command::Clear {
+            include_pinned,
+            reply,
+        })? {
+            Reply::Done { affected } => Ok(affected),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
     /// 写回剪贴板并登记抑制信息：序列号 + 内容哈希，双重兜底。
     pub fn write_back(&mut self, text: &str) -> Result<(), String> {
         let seq = crate::infrastructure::windows::clipboard::write_text(text)?;

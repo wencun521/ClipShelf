@@ -1,24 +1,29 @@
-//! 阶段 1 技术原型：系统复制 → 监听 → 读文本 → SQLite 去重 → 重启可查 → 写回不循环。
-//!
-//! 运行 `clipboard-history.exe --selftest` 可对真实 Win32 剪贴板链路做一次自检。
+//! 剪贴板历史管理器。默认启动桌面应用；`--console` 为无界面调试模式，
+//! `--selftest` 对真实 Win32 剪贴板链路做一次自检。
 
+mod app;
 mod domain;
 mod event;
 mod infrastructure;
 mod selftest;
 mod session;
+mod ui;
 
 use std::error::Error;
-use std::io::{self, BufRead};
 use std::sync::mpsc;
 use std::thread;
 
+use cpui::{Options, Shortcut};
+use cpui_desktop::{Acquired, GlobalShortcuts, SingleInstance};
+
+use app::{APP_ID, HistoryApp, Setup};
 use event::AppEvent;
 use infrastructure::database::{self, Reply};
 use session::{Session, print_item};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
     if args.iter().any(|arg| arg == "--selftest") {
         enable_utf8_console();
         std::process::exit(match selftest::run() {
@@ -30,30 +35,75 @@ fn main() {
         });
     }
 
-    if let Err(err) = run() {
+    let result = if args.iter().any(|arg| arg == "--console") {
+        enable_utf8_console();
+        run_console()
+    } else {
+        run_gui()
+    };
+
+    if let Err(err) = result {
         eprintln!("错误：{err}");
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    enable_utf8_console();
-
+fn prepare() -> Result<(Session, mpsc::Receiver<AppEvent>, event::EventSender), Box<dyn Error>> {
     let path = database::db_path();
     let conn = database::open(&path)?;
 
     let (command_tx, command_rx) = mpsc::channel();
-    let storage = thread::spawn(move || database::run(conn, command_rx));
+    thread::spawn(move || database::run(conn, command_rx));
 
     let (event_tx, event_rx) = mpsc::channel();
     infrastructure::windows::clipboard::spawn(event_tx.clone());
+
+    Ok((Session::new(command_tx), event_rx, event_tx))
+}
+
+fn run_gui() -> Result<(), Box<dyn Error>> {
+    let instance = match SingleInstance::acquire(APP_ID) {
+        Ok(Acquired::Held(instance)) => instance,
+        Ok(Acquired::Forwarded) => return Ok(()),
+        Err(err) => return Err(format!("单实例检查失败：{err}").into()),
+    };
+
+    let (session, events, _) = prepare()?;
+
+    let shortcuts = GlobalShortcuts::new(APP_ID).map_err(|e| format!("全局快捷键不可用：{e}"))?;
+    let shortcut = Shortcut::parse("mod-shift-v").expect("合法快捷键");
+    let shortcut_error = shortcuts
+        .register(shortcut, "唤出剪贴板历史")
+        .err()
+        .map(|e| e.to_string());
+
+    let app = HistoryApp::new(Setup {
+        session,
+        events,
+        instance,
+        shortcuts,
+        shortcut,
+        shortcut_error,
+    });
+
+    let options = Options::new("剪贴板历史")
+        .size(560, 620)
+        .min_size(420, 340)
+        .app_id(APP_ID);
+    if let Err(err) = cpui::run(options, app) {
+        return Err(format!("界面启动失败：{err}").into());
+    }
+    Ok(())
+}
+
+fn run_console() -> Result<(), Box<dyn Error>> {
+    let (session, event_rx, event_tx) = prepare()?;
+    let mut session = session;
     spawn_stdin_reader(event_tx);
 
-    println!("剪贴板历史管理器 · 技术原型（阶段 1）");
-    println!("数据库：{}", path.display());
+    println!("剪贴板历史管理器 · 控制台模式");
+    println!("数据库：{}", database::db_path().display());
     println!("监听已启动。复制任意文本试试，输入 help 查看命令。\n");
-
-    let mut session = Session::new(command_tx);
 
     while let Ok(event) = event_rx.recv() {
         match event {
@@ -93,15 +143,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let _ = session.shutdown();
-    let _ = storage.join();
+    session.shutdown();
     println!("已退出。");
     Ok(())
 }
 
 fn spawn_stdin_reader(sender: event::EventSender) {
+    use std::io::BufRead;
     thread::spawn(move || {
-        let stdin = io::stdin();
+        let stdin = std::io::stdin();
         let mut line = String::new();
         loop {
             line.clear();
