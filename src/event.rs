@@ -1,0 +1,19 @@
+//! 进程内事件：Windows 监听线程与标准输入线程都会向主循环投递事件。
+
+use std::sync::mpsc::Sender;
+
+#[derive(Debug)]
+pub enum AppEvent {
+    /// 监听线程收到剪贴板变化，已读出文本和当时的剪贴板序列号。
+    Clipboard { text: String, seq: u32 },
+    /// 剪贴板读取失败，只含诊断信息。
+    ClipboardReadFailed(String),
+    /// 监听窗口注册完成，可以开始接收通知。
+    ListenerReady,
+    /// 用户从控制台输入的一行命令。
+    Input(String),
+    /// 监听线程异常退出或监听注册失败。
+    ListenerStopped(String),
+}
+
+pub type EventSender = Sender<AppEvent>;

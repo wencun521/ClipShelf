@@ -1,0 +1,426 @@
+//! SQLite 存储线程：进程内唯一写入路径。
+//!
+//! 主线程只通过 `Command` 与这里通信，连接不出线程。
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::domain::HistoryItem;
+use crate::domain::service::{content_hash, is_recordable};
+
+pub const DEFAULT_CAPACITY: i64 = 1_000;
+
+pub enum Command {
+    Upsert {
+        text: String,
+        reply: Sender<Reply>,
+    },
+    List {
+        limit: u32,
+        reply: Sender<Reply>,
+    },
+    Search {
+        query: String,
+        limit: u32,
+        reply: Sender<Reply>,
+    },
+    Get {
+        id: i64,
+        reply: Sender<Reply>,
+    },
+    SetPinned {
+        id: i64,
+        pinned: bool,
+        reply: Sender<Reply>,
+    },
+    Delete {
+        id: i64,
+        reply: Sender<Reply>,
+    },
+    Clear {
+        include_pinned: bool,
+        reply: Sender<Reply>,
+    },
+    Count {
+        reply: Sender<Reply>,
+    },
+    Shutdown,
+}
+
+pub enum Reply {
+    Upserted {
+        item: HistoryItem,
+        is_new: bool,
+        evicted: usize,
+    },
+    Items(Vec<HistoryItem>),
+    Item(Option<HistoryItem>),
+    Done {
+        affected: usize,
+    },
+    Count(i64),
+    Error(String),
+}
+
+pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // 读取与写入并存时更稳；返回值为实际生效的 journal mode。
+    let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+/// 存储线程入口：持有连接，顺序执行命令，直到收到 `Shutdown` 或发送端断开。
+pub fn run(conn: Connection, rx: Receiver<Command>) {
+    let mut conn = conn;
+    while let Ok(command) = rx.recv() {
+        match command {
+            Command::Upsert { text, reply } => {
+                respond(reply, upsert(&mut conn, &text));
+            }
+            Command::List { limit, reply } => {
+                respond(reply, list(&conn, limit).map(Reply::Items));
+            }
+            Command::Search { query, limit, reply } => {
+                respond(reply, search(&conn, &query, limit).map(Reply::Items));
+            }
+            Command::Get { id, reply } => {
+                respond(reply, get(&conn, id).map(Reply::Item));
+            }
+            Command::SetPinned { id, pinned, reply } => {
+                respond(reply, set_pinned(&conn, id, pinned).map(|affected| Reply::Done { affected }));
+            }
+            Command::Delete { id, reply } => {
+                respond(reply, delete(&conn, id).map(|affected| Reply::Done { affected }));
+            }
+            Command::Clear { include_pinned, reply } => {
+                respond(
+                    reply,
+                    clear(&conn, include_pinned).map(|affected| Reply::Done { affected }),
+                );
+            }
+            Command::Count { reply } => {
+                respond(reply, count(&conn).map(Reply::Count));
+            }
+            Command::Shutdown => break,
+        }
+    }
+}
+
+fn respond(reply: Sender<Reply>, result: Result<Reply, String>) {
+    let _ = reply.send(result.unwrap_or_else(Reply::Error));
+}
+
+fn to_msg(err: rusqlite::Error) -> String {
+    err.to_string()
+}
+
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 1 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS history_items (
+                 id              INTEGER PRIMARY KEY,
+                 content         TEXT NOT NULL,
+                 content_hash    TEXT NOT NULL UNIQUE,
+                 created_at      INTEGER NOT NULL,
+                 last_copied_at  INTEGER NOT NULL,
+                 copy_count      INTEGER NOT NULL DEFAULT 1 CHECK (copy_count >= 1),
+                 is_pinned       INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1))
+             );
+             CREATE INDEX IF NOT EXISTS idx_history_items_last_copied
+                 ON history_items(is_pinned, last_copied_at DESC);
+             CREATE TABLE IF NOT EXISTS settings (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             INSERT OR IGNORE INTO settings(key, value) VALUES ('capacity', '1000');
+             PRAGMA user_version = 1;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
+
+pub fn db_path() -> PathBuf {
+    if let Ok(path) = std::env::var("CLIPBOARD_HISTORY_DB") {
+        return PathBuf::from(path);
+    }
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(base).join("clipboard-history").join("history.db")
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn row_to_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
+    Ok(HistoryItem {
+        id: row.get("id")?,
+        content: row.get("content")?,
+        created_at: row.get("created_at")?,
+        last_copied_at: row.get("last_copied_at")?,
+        copy_count: row.get("copy_count")?,
+        is_pinned: row.get::<_, i64>("is_pinned")? != 0,
+    })
+}
+
+const COLUMNS: &str = "id, content, created_at, last_copied_at, copy_count, is_pinned";
+
+fn upsert(conn: &mut Connection, text: &str) -> Result<Reply, String> {
+    if !is_recordable(text) {
+        return Err("空文本不入库".into());
+    }
+    let hash = content_hash(text);
+    let timestamp = now();
+    let tx = conn.transaction().map_err(to_msg)?;
+
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM history_items WHERE content_hash = ?1",
+            params![hash],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(to_msg)?;
+
+    let (id, is_new) = match existing {
+        Some(id) => {
+            tx.execute(
+                "UPDATE history_items
+                    SET last_copied_at = ?1, copy_count = copy_count + 1
+                  WHERE id = ?2",
+                params![timestamp, id],
+            )
+            .map_err(to_msg)?;
+            (id, false)
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO history_items
+                    (content, content_hash, created_at, last_copied_at, copy_count, is_pinned)
+                 VALUES (?1, ?2, ?3, ?3, 1, 0)",
+                params![text, hash, timestamp],
+            )
+            .map_err(to_msg)?;
+            (tx.last_insert_rowid(), true)
+        }
+    };
+
+    let evicted = trim(&tx)?;
+    let item = tx
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM history_items WHERE id = ?1"),
+            params![id],
+            row_to_item,
+        )
+        .map_err(to_msg)?;
+    tx.commit().map_err(to_msg)?;
+    Ok(Reply::Upserted {
+        item,
+        is_new,
+        evicted,
+    })
+}
+
+/// 只清理最旧的非置顶记录；置顶永不参与清理。
+fn trim(conn: &Connection) -> Result<usize, String> {
+    let capacity: i64 = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'capacity'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(to_msg)?
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_CAPACITY);
+
+    conn.execute(
+        "DELETE FROM history_items
+          WHERE is_pinned = 0
+            AND id NOT IN (
+                SELECT id FROM history_items
+                 WHERE is_pinned = 0
+                 ORDER BY last_copied_at DESC, id DESC
+                 LIMIT ?1
+            )",
+        params![capacity],
+    )
+    .map_err(to_msg)
+}
+
+fn list(conn: &Connection, limit: u32) -> Result<Vec<HistoryItem>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM history_items
+              ORDER BY is_pinned DESC, last_copied_at DESC, id DESC
+              LIMIT ?1"
+        ))
+        .map_err(to_msg)?;
+    let rows = stmt
+        .query_map(params![limit], row_to_item)
+        .map_err(to_msg)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(to_msg)
+}
+
+/// 转义 LIKE 通配符，让用户输入按字面匹配。
+fn like_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+fn search(conn: &Connection, query: &str, limit: u32) -> Result<Vec<HistoryItem>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM history_items
+              WHERE content LIKE ?1 ESCAPE '\\'
+              ORDER BY is_pinned DESC, last_copied_at DESC, id DESC
+              LIMIT ?2"
+        ))
+        .map_err(to_msg)?;
+    let rows = stmt
+        .query_map(params![like_pattern(query), limit], row_to_item)
+        .map_err(to_msg)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(to_msg)
+}
+
+fn get(conn: &Connection, id: i64) -> Result<Option<HistoryItem>, String> {
+    conn.query_row(
+        &format!("SELECT {COLUMNS} FROM history_items WHERE id = ?1"),
+        params![id],
+        row_to_item,
+    )
+    .optional()
+    .map_err(to_msg)
+}
+
+fn set_pinned(conn: &Connection, id: i64, pinned: bool) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE history_items SET is_pinned = ?1 WHERE id = ?2",
+        params![i64::from(pinned), id],
+    )
+    .map_err(to_msg)
+}
+
+fn delete(conn: &Connection, id: i64) -> Result<usize, String> {
+    conn.execute("DELETE FROM history_items WHERE id = ?1", params![id])
+        .map_err(to_msg)
+}
+
+fn clear(conn: &Connection, include_pinned: bool) -> Result<usize, String> {
+    let sql = if include_pinned {
+        "DELETE FROM history_items"
+    } else {
+        "DELETE FROM history_items WHERE is_pinned = 0"
+    };
+    conn.execute(sql, []).map_err(to_msg)
+}
+
+fn count(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("SELECT COUNT(*) FROM history_items", [], |row| row.get(0))
+        .map_err(to_msg)
+}
+
+/// 只读查询，供自检在重开数据库后验证持久化。
+pub fn load(conn: &Connection, id: i64) -> rusqlite::Result<Option<HistoryItem>> {
+    conn.query_row(
+        &format!("SELECT {COLUMNS} FROM history_items WHERE id = ?1"),
+        params![id],
+        row_to_item,
+    )
+    .optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn dedup_updates_instead_of_inserting() {
+        let mut conn = memory_db();
+        let first = upsert(&mut conn, "你好").unwrap();
+        let second = upsert(&mut conn, "你好").unwrap();
+        match (first, second) {
+            (
+                Reply::Upserted {
+                    item: a, is_new: true, ..
+                },
+                Reply::Upserted {
+                    item: b, is_new: false, ..
+                },
+            ) => {
+                assert_eq!(a.id, b.id);
+                assert_eq!(b.copy_count, 2);
+                assert_eq!(b.created_at, a.created_at);
+            }
+            _ => panic!("unexpected replies"),
+        }
+        assert_eq!(count(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn raw_text_is_preserved_exactly() {
+        let mut conn = memory_db();
+        let text = "  第一行\r\n第二行\temoji 🙂  ";
+        upsert(&mut conn, text).unwrap();
+        let id = count(&conn).unwrap();
+        let stored = get(&conn, id).unwrap().unwrap();
+        assert_eq!(stored.content, text);
+    }
+
+    #[test]
+    fn trim_keeps_pinned_and_newest() {
+        let mut conn = memory_db();
+        conn.execute("UPDATE settings SET value='2' WHERE key='capacity'", [])
+            .unwrap();
+        for text in ["a", "b", "c", "d"] {
+            upsert(&mut conn, text).unwrap();
+        }
+        let pinned_id = search(&conn, "d", 10).unwrap()[0].id;
+        set_pinned(&conn, pinned_id, true).unwrap();
+        upsert(&mut conn, "e").unwrap();
+
+        let items = list(&conn, 10).unwrap();
+        let contents: Vec<_> = items.iter().map(|i| i.content.as_str()).collect();
+        // 容量 2 只约束非置顶：置顶的 d 保留，非置顶保留最新的 e、c。
+        assert_eq!(contents, vec!["d", "e", "c"]);
+        assert!(items[0].is_pinned);
+    }
+
+    #[test]
+    fn search_escapes_wildcards() {
+        let mut conn = memory_db();
+        upsert(&mut conn, "100% done").unwrap();
+        upsert(&mut conn, "100x done").unwrap();
+        let hits = search(&conn, "%", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "100% done");
+    }
+}

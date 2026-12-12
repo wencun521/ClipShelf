@@ -1,0 +1,244 @@
+//! 控制台会话：把用户命令翻译成存储线程命令，并维护写回抑制状态。
+
+use std::error::Error;
+use std::io::{self, Write};
+use std::sync::mpsc::{self, Sender};
+
+use crate::domain::HistoryItem;
+use crate::domain::service::content_hash;
+use crate::infrastructure::database::{Command, Reply};
+
+/// 应用自己写回剪贴板后，记录预期的序列号和内容哈希，用于抑制内部通知。
+#[derive(Debug)]
+struct Suppression {
+    hash: String,
+    seq: u32,
+}
+
+pub struct Session {
+    commands: Sender<Command>,
+    suppression: Option<Suppression>,
+}
+
+impl Session {
+    pub fn new(commands: Sender<Command>) -> Self {
+        Self {
+            commands,
+            suppression: None,
+        }
+    }
+
+    pub fn call(&self, build: impl FnOnce(Sender<Reply>) -> Command) -> Result<Reply, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.commands
+            .send(build(reply_tx))
+            .map_err(|_| "存储线程已停止".to_string())?;
+        reply_rx.recv().map_err(|_| "存储线程无响应".to_string())
+    }
+
+    pub fn upsert(&self, text: &str) -> Result<Reply, String> {
+        self.call(|reply| Command::Upsert {
+            text: text.to_string(),
+            reply,
+        })
+    }
+
+    /// 写回剪贴板并登记抑制信息：序列号 + 内容哈希，双重兜底。
+    pub fn write_back(&mut self, text: &str) -> Result<(), String> {
+        let seq = crate::infrastructure::windows::clipboard::write_text(text)?;
+        self.suppression = Some(Suppression {
+            hash: content_hash(text),
+            seq,
+        });
+        Ok(())
+    }
+
+    /// 判定这次系统通知是否由本应用写回触发；匹配后清空预期，避免误吞后续外部复制。
+    pub fn is_internal_write(&mut self, seq: u32, text: &str) -> bool {
+        let Some(expected) = self.suppression.take() else {
+            return false;
+        };
+        expected.seq == seq || expected.hash == content_hash(text)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.commands.send(Command::Shutdown);
+    }
+
+    /// 返回 `true` 表示退出。
+    pub fn handle_input(&mut self, line: &str) -> Result<bool, Box<dyn Error>> {
+        let mut parts = line.split_whitespace();
+        let Some(command) = parts.next() else {
+            return Ok(false);
+        };
+        let rest: Vec<&str> = parts.collect();
+
+        match command {
+            "help" | "?" | "帮助" => print_help(),
+            "quit" | "exit" | "q" | "退出" => return Ok(true),
+            "list" | "ls" => {
+                let limit = parse_limit(rest.first().copied()).unwrap_or(50);
+                match self.call(|reply| Command::List { limit, reply })? {
+                    Reply::Items(items) => print_items(&items),
+                    Reply::Error(err) => println!("✗ {err}"),
+                    _ => {}
+                }
+            }
+            "search" | "find" => {
+                let query = rest.join(" ");
+                if query.is_empty() {
+                    println!("用法：search <关键词>");
+                } else {
+                    match self.call(|reply| Command::Search {
+                        query,
+                        limit: 50,
+                        reply,
+                    })? {
+                        Reply::Items(items) => print_items(&items),
+                        Reply::Error(err) => println!("✗ {err}"),
+                        _ => {}
+                    }
+                }
+            }
+            "copy" | "cp" => match parse_id(rest.first().copied()) {
+                Some(id) => match self.call(|reply| Command::Get { id, reply })? {
+                    Reply::Item(Some(item)) => {
+                        self.write_back(&item.content)?;
+                        println!("#{} 已写回剪贴板，内容不变，不新增记录。", item.id);
+                    }
+                    Reply::Item(None) => println!("✗ 没有 #{id}"),
+                    Reply::Error(err) => println!("✗ {err}"),
+                    _ => {}
+                },
+                None => println!("用法：copy <id>"),
+            },
+            "pin" | "unpin" => {
+                let pinned = command == "pin";
+                match parse_id(rest.first().copied()) {
+                    Some(id) => match self.call(|reply| Command::SetPinned { id, pinned, reply })? {
+                        Reply::Done { affected: 0 } => println!("✗ 没有 #{id}"),
+                        Reply::Done { .. } => {
+                            println!("#{id} 已{}", if pinned { "置顶" } else { "取消置顶" })
+                        }
+                        Reply::Error(err) => println!("✗ {err}"),
+                        _ => {}
+                    },
+                    None => println!("用法：{command} <id>"),
+                }
+            }
+            "del" | "delete" => match parse_id(rest.first().copied()) {
+                Some(id) => match self.call(|reply| Command::Delete { id, reply })? {
+                    Reply::Done { affected: 0 } => println!("✗ 没有 #{id}"),
+                    Reply::Done { .. } => println!("#{id} 已删除"),
+                    Reply::Error(err) => println!("✗ {err}"),
+                    _ => {}
+                },
+                None => println!("用法：del <id>"),
+            },
+            "clear" => {
+                let include_pinned = rest.contains(&"--include-pinned");
+                let answer = {
+                    print!(
+                        "确认清空{}？输入 yes 继续：",
+                        if include_pinned {
+                            "全部记录（含置顶）"
+                        } else {
+                            "非置顶记录"
+                        }
+                    );
+                    let _ = io::stdout().flush();
+                    read_stdin_line().unwrap_or_default()
+                };
+                if answer.trim() != "yes" {
+                    println!("已取消。");
+                } else {
+                    match self.call(|reply| Command::Clear {
+                        include_pinned,
+                        reply,
+                    })? {
+                        Reply::Done { affected } => println!("已清空 {affected} 条记录"),
+                        Reply::Error(err) => println!("✗ {err}"),
+                        _ => {}
+                    }
+                }
+            }
+            "count" => match self.call(|reply| Command::Count { reply })? {
+                Reply::Count(n) => println!("当前共 {n} 条记录"),
+                Reply::Error(err) => println!("✗ {err}"),
+                _ => {}
+            },
+            other => println!("未知命令：{other}（输入 help 查看可用命令）"),
+        }
+        Ok(false)
+    }
+}
+
+fn read_stdin_line() -> Option<String> {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).ok()?;
+    Some(line.trim_end().to_string())
+}
+
+fn parse_id(raw: Option<&str>) -> Option<i64> {
+    raw?.trim_start_matches('#').parse().ok()
+}
+
+fn parse_limit(raw: Option<&str>) -> Option<u32> {
+    raw?.parse().ok()
+}
+
+pub fn print_items(items: &[HistoryItem]) {
+    if items.is_empty() {
+        println!("（没有记录）");
+        return;
+    }
+    println!(
+        "{:<6}{:<4}{:<6}{:<14} {}",
+        "ID", "置顶", "次数", "最后复制", "预览"
+    );
+    for item in items {
+        println!(
+            "#{:<5}{:<4}{:<6}{:<14} {}",
+            item.id,
+            if item.is_pinned { "📌" } else { "" },
+            format!("{}×", item.copy_count),
+            fmt_time(item.last_copied_at),
+            item.preview(60)
+        );
+    }
+}
+
+pub fn print_item(is_new: bool, item: &HistoryItem) {
+    println!(
+        "[{} #{}] {}× {}  {}",
+        if is_new { "新增" } else { "更新" },
+        item.id,
+        item.copy_count,
+        fmt_time(item.last_copied_at),
+        item.preview(60)
+    );
+}
+
+pub fn fmt_time(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|utc| {
+            utc.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn print_help() {
+    println!(
+        "命令：
+  list [n]                最近 n 条（默认 50）
+  search <关键词>          按字面匹配搜索
+  copy <id>               把完整原文写回剪贴板
+  pin <id> / unpin <id>   置顶 / 取消置顶
+  del <id>                删除单条
+  clear [--include-pinned] 清空历史（需输入 yes 确认）
+  count                   记录总数
+  quit                    退出"
+    );
+}

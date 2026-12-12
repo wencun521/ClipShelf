@@ -72,28 +72,27 @@ cpui-desktop：托盘 / 全局快捷键 / 单实例 ─────┘
 
 ## 5. 建议代码结构
 
-以下为规划结构，不代表已创建代码：
+当前阶段 1 原型已落地以下结构，CPUI 相关文件待阶段 1 后半段加入：
 
 ```text
 src/
-├── main.rs                 # 组合依赖、单实例、启动应用
-├── app.rs                  # CPUI App、update、应用状态
+├── main.rs                 # 组合依赖、事件循环、启动
+├── session.rs              # 控制台命令、写回抑制状态
+├── event.rs                # 后台线程 → 主循环事件
+├── selftest.rs             # 真实 Win32 剪贴板链路自检
 ├── domain/
 │   ├── mod.rs
 │   ├── item.rs             # HistoryItem 等领域模型
-│   └── service.rs          # 去重、排序、清理等业务规则
-├── infrastructure/
-│   ├── mod.rs
-│   ├── database.rs         # 存储线程、连接、事务和迁移
-│   └── windows/
-│       ├── mod.rs
-│       ├── clipboard.rs    # 系统通知与文本读写
-│       └── autostart.rs    # 当前用户开机启动
-└── ui/
+│   └── service.rs          # 内容哈希、可记录判断
+└── infrastructure/
     ├── mod.rs
-    ├── history.rs          # 历史列表和搜索
-    └── settings.rs         # 设置页
+    ├── database.rs         # 存储线程、连接、事务和迁移
+    └── windows/
+        ├── mod.rs
+        └── clipboard.rs    # 系统通知与文本读写
 ```
+
+后续加入 CPUI 时，`ui/` 与 `infrastructure/windows/autostart.rs` 按原规划补充。
 
 领域层不得引用 CPUI 或 Windows API；存储层通过接口与领域服务交互。
 

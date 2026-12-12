@@ -6,9 +6,20 @@
 
 ## 当前状态
 
-- 阶段：需求与技术方案沉淀
-- 代码：尚未开始
-- 目标：先验证 CPUI、Windows 剪贴板监听、托盘、全局快捷键和 SQLite 的组合可行性，再实现完整 MVP
+- 阶段：阶段 1 技术验证进行中
+- 代码：控制台原型（无 CPUI 界面），已覆盖剪贴板监听与 SQLite 闭环
+- 已验证：系统复制通知 → 读取原文 → 去重写入 → 关闭重开恢复 → 写回剪贴板不产生重复记录，可用 `cargo run -- --selftest` 复跑
+- 未验证：CPUI 窗口、托盘、全局快捷键、单实例、开机启动、CPUI Waker 唤醒
+
+## 快速开始
+
+```bash
+cargo run                 # 启动监听，控制台输入 help 查看命令
+cargo run -- --selftest   # 对真实 Win32 剪贴板链路做一次自检
+cargo test                # 领域规则与 SQLite 集成测试
+```
+
+数据库默认位于 `%LOCALAPPDATA%\clipboard-history\history.db`，可用环境变量 `CLIPBOARD_HISTORY_DB` 覆盖（自检和测试依赖这一点）。
 
 ## 已确认的首版边界
 
