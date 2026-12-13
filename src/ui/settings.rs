@@ -44,6 +44,10 @@ impl HistoryApp {
         }
 
         let theme = ui.theme();
+        let mut nav_theme = theme;
+        // CPUI 侧边栏用 theme.muted 绘制选中与悬停底色。面板本身已是 muted，
+        // 给条目混入少量强调色后选中态才有可辨识的颜色变化。
+        nav_theme.muted = theme.muted.mix(theme.accent, 0.18);
         let capturing = self.capturing_shortcut;
         let shortcut = self.shortcut.to_string();
         let status = self.shortcut_status.clone();
@@ -59,11 +63,13 @@ impl HistoryApp {
                 .gap(2)
                 .bg(theme.muted)
                 .children(|ui| {
-                    ui.sidebar_label("设置");
-                    ui.sidebar_item(&mut section, SettingsSection::Shortcut, "快捷键")
-                        .icon(IconName::Keyboard);
-                    ui.sidebar_item(&mut section, SettingsSection::About, "关于")
-                        .icon(IconName::Info);
+                    ui.with_theme(nav_theme, |ui| {
+                        ui.sidebar_label("设置");
+                        ui.sidebar_item(&mut section, SettingsSection::Shortcut, "快捷键")
+                            .icon(IconName::Keyboard);
+                        ui.sidebar_item(&mut section, SettingsSection::About, "关于")
+                            .icon(IconName::Info);
+                    });
                     ui.spacer();
                 });
             ui.column().w(1).h_fill().bg(theme.border).children(|_| {});
