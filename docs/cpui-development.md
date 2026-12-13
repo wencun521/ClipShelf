@@ -2,6 +2,8 @@
 
 适用于本仓库的 Windows 桌面应用。2026-12-13 核对了 [Cargo.lock](../Cargo.lock) 中的 `cpui 0.3.0` 和 `cpui-desktop 0.3.0`。升级后优先核对锁定版本的 API 与示例。本文区分当前实现和后续建议，功能进度以 [MVP 计划](mvp-plan.md) 为准。
 
+`cpui-desktop` 以本地副本 [vendor/cpui-desktop](../vendor/cpui-desktop) 引入：右键托盘图标改为发出 `TrayEvent::ContextMenu`，菜单由应用在独立的小窗口中用 CPUI 绘制；升级依赖时先比对该目录与上游的差异。
+
 ## 先定位改动
 
 | 要改什么 | 从哪里读起 | 改完重点检查 |

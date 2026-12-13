@@ -2,10 +2,10 @@
 
 use std::sync::mpsc::Receiver;
 
-use cpui::{App, AppControl, Bitmap, Shortcut, Ui, Waker, Window};
+use cpui::{App, AppControl, Bitmap, Options, Shortcut, Ui, Waker, Window};
 use cpui_desktop::{
     Error as ShortcutError, Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray,
-    TrayEvent, TrayItem, TrayMenu,
+    TrayEvent,
 };
 
 use crate::domain::HistoryItem;
@@ -21,6 +21,11 @@ pub const APP_ID: &str = "com.local.clipboard-history";
 const SHORTCUT_SETTING: &str = "shortcut";
 pub(crate) const DEFAULT_SHORTCUT: &str = "mod-shift-v";
 const SHORTCUT_DESCRIPTION: &str = "唤出剪贴板历史";
+
+/// 托盘右键菜单所在的小窗口。
+const TRAY_MENU_WINDOW: &str = "tray-menu";
+/// 托盘菜单的窗口尺寸，逻辑像素。
+const TRAY_MENU_SIZE: (f32, f32) = (216.0, 158.0);
 
 /// 历史列表的筛选条件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +91,9 @@ pub struct HistoryApp {
     pub(crate) settings_section: SettingsSection,
     pub(crate) shortcut_status: String,
     tray: Option<Tray>,
+    pub(crate) tray_menu_focused: bool,
+    pub(crate) show_main_pending: bool,
+    pub(crate) quit_pending: bool,
     waker: Option<Waker>,
     pub(crate) query: String,
     pub(crate) items: Vec<HistoryItem>,
@@ -138,6 +146,9 @@ impl HistoryApp {
             settings_section: SettingsSection::Shortcut,
             shortcut_status: String::new(),
             tray: None,
+            tray_menu_focused: false,
+            show_main_pending: false,
+            quit_pending: false,
             waker: None,
             query: String::new(),
             items: Vec::new(),
@@ -295,25 +306,6 @@ impl HistoryApp {
         } else {
             "监听中".to_string()
         };
-        self.sync_tray();
-    }
-
-    fn sync_tray(&self) {
-        if let Some(tray) = &self.tray {
-            tray.set_menu(&self.menu());
-        }
-    }
-
-    fn menu(&self) -> TrayMenu {
-        TrayMenu::new()
-            .item(TrayItem::new("open", "打开历史"))
-            .item(
-                TrayItem::new("pause", if self.paused { "恢复记录" } else { "暂停记录" })
-                    .checked(self.paused),
-            )
-            .item(TrayItem::new("settings", "设置…"))
-            .separator()
-            .item(TrayItem::new("quit", "退出"))
     }
 
     fn wire_sources(&mut self, app: &mut AppControl<'_>) {
@@ -328,12 +320,33 @@ impl HistoryApp {
         if !app.windows().contains(&Window::MAIN) {
             return;
         }
+        let menu = Window::named(TRAY_MENU_WINDOW);
+        if app.windows().contains(&menu) {
+            app.close_window(menu);
+        }
         // 每次呼出都刷新相对时间和最新记录。
         self.paste_target = Target::capture();
         self.pending_paste = None;
         self.dirty = true;
         app.show_window(Window::MAIN);
         app.focus_window(Window::MAIN);
+    }
+
+    /// 在鼠标位置打开 CPUI 绘制的托盘菜单窗口。
+    fn open_tray_menu(&mut self, app: &mut AppControl<'_>, cursor_x: i32, cursor_y: i32) {
+        let (x, y) = tray_menu_position(cursor_x, cursor_y);
+        self.tray_menu_focused = false;
+        self.detail_open = false;
+        self.detail_item = None;
+        let options = Options::new("剪贴板历史")
+            .decorations(false)
+            .resizable(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .focused(true)
+            .position(x, y)
+            .size(TRAY_MENU_SIZE.0, TRAY_MENU_SIZE.1);
+        app.open_window(Window::named(TRAY_MENU_WINDOW), options);
     }
 
     fn toggle_window(&mut self, app: &mut AppControl<'_>) {
@@ -472,7 +485,9 @@ impl HistoryApp {
 
 impl App for HistoryApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        if self.settings_open {
+        if ui.window() == Window::named(TRAY_MENU_WINDOW) {
+            self.tray_menu(ui);
+        } else if self.settings_open {
             self.settings_page(ui);
         } else {
             self.history(ui);
@@ -480,7 +495,10 @@ impl App for HistoryApp {
     }
 
     /// 关闭按钮收进托盘，不结束进程；真正退出由托盘菜单发起。
-    fn close_requested(&mut self, _window: Window) -> bool {
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == Window::named(TRAY_MENU_WINDOW) {
+            return true;
+        }
         if self.quitting {
             return true;
         }
@@ -515,34 +533,20 @@ impl App for HistoryApp {
                         tray.wake_with(waker.clone());
                     }
                     tray.set_tooltip("剪贴板历史");
-                    tray.set_menu(&self.menu());
                     self.tray = Some(tray);
                 }
                 Err(err) => self.status = format!("托盘不可用：{err}"),
             }
         }
 
-        let mut quit = false;
         if let Some(tray) = &self.tray {
             for event in tray.events() {
                 match event {
                     TrayEvent::Clicked => self.show_window(app),
-                    TrayEvent::Menu(id) if id == "quit" => quit = true,
-                    TrayEvent::Menu(id) if id == "pause" => self.toggle_pause(),
-                    TrayEvent::Menu(id) if id == "settings" => {
-                        self.request_settings();
-                        self.show_window(app);
-                    }
-                    TrayEvent::Menu(id) if id == "open" => self.show_window(app),
-                    TrayEvent::Menu(_) => self.show_window(app),
+                    TrayEvent::ContextMenu { x, y } => self.open_tray_menu(app, x, y),
                     _ => {}
                 }
             }
-        }
-        if quit {
-            self.quitting = true;
-            app.quit();
-            return;
         }
 
         while let Ok(event) = self.events.try_recv() {
@@ -610,6 +614,14 @@ impl App for HistoryApp {
             self.cancel_capture();
             app.hide_window(Window::MAIN);
         }
+
+        if std::mem::take(&mut self.show_main_pending) {
+            self.show_window(app);
+        }
+        if std::mem::take(&mut self.quit_pending) {
+            self.quitting = true;
+            app.quit();
+        }
     }
 }
 
@@ -653,6 +665,53 @@ fn describe_shortcut_error(shortcut: Shortcut, err: &ShortcutError) -> String {
         ShortcutError::Unavailable(reason) => format!("快捷键不可用：{reason}"),
         _ => format!("注册 {shortcut} 失败：{err}"),
     }
+}
+
+/// 把屏幕物理坐标换算成 CPUI 的逻辑坐标，并把菜单完整放进工作区。
+fn tray_menu_position(cursor_x: i32, cursor_y: i32) -> (f32, f32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let mut dpi = 96u32;
+    let mut work = None;
+    // SAFETY: `POINT` is a value, and the flags name the nearest monitor.
+    let monitor = unsafe {
+        MonitorFromPoint(POINT { x: cursor_x, y: cursor_y }, MONITOR_DEFAULTTONEAREST)
+    };
+    if !monitor.is_invalid() {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..MONITORINFO::default()
+        };
+        // SAFETY: `info` is a live `MONITORINFO` of the size it says.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            work = Some(info.rcWork);
+        }
+        let mut dpi_y = 96u32;
+        // SAFETY: both pointers are live, and the type asks for the effective DPI.
+        let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) };
+    }
+    let scale = (dpi as f32 / 96.0).max(0.5);
+    let width = TRAY_MENU_SIZE.0 * scale;
+    let height = TRAY_MENU_SIZE.1 * scale;
+    let (mut x, mut y) = (cursor_x as f32, cursor_y as f32 - height);
+    if let Some(work) = work {
+        let (left, top) = (work.left as f32, work.top as f32);
+        let (right, bottom) = (work.right as f32, work.bottom as f32);
+        if x + width > right {
+            x = right - width;
+        }
+        x = x.max(left);
+        // 顶部任务栏下向上放不下时改为向下展开。
+        if y < top {
+            y = cursor_y as f32;
+        }
+        y = y.min(bottom - height).max(top);
+    }
+    (x / scale, y / scale)
 }
 
 /// 圆角矩形的覆盖率，边缘一像素抗锯齿。

@@ -31,6 +31,8 @@
 
 `cpui` 与 `cpui-desktop` 使用相互匹配的版本。应用仓库应提交 `Cargo.lock`，升级前阅读变更日志并重新执行系统能力验证。
 
+`cpui-desktop` 通过 `[patch.crates-io]` 指向本地副本 `vendor/cpui-desktop`，只修补了托盘：右键不再弹原生菜单，而是发出 `ContextMenu { x, y }` 事件，由应用用 CPUI 在鼠标位置绘制菜单。这样菜单与应用同一套主题，也避开第三方顶部任务栏传入缺失或错误锚点的问题。升级依赖时需把上游改动同步到该目录。
+
 参考：
 
 - CPUI 指南：<https://cpui.io/zh-cn/guides/guide/>
@@ -97,6 +99,7 @@ src/
     ├── mod.rs
     ├── history.rs          # 单列历史窗口、筛选、分页、详情 sheet、清空确认
     ├── settings.rs         # 独立设置页：侧边栏导航、快捷键、关于
+    ├── tray_menu.rs        # 托盘右键菜单：CPUI 绘制的紧凑菜单窗口
     └── content_icon.rs     # 记录类型图标
 ```
 

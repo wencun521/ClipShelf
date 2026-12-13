@@ -634,8 +634,6 @@ dependencies = [
 [[package]]
 name = "cpui-desktop"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b954297c7a2dd1e84eb113a11a77ddcb5d260f8c79bb892cb94a27e3c5c1c647"
 dependencies = [
  "async-channel",
  "cpui",
