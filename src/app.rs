@@ -29,15 +29,18 @@ const PAGE_SIZE: u32 = 50;
 pub(crate) struct RowView {
     pub(crate) id: i64,
     pub(crate) preview: String,
+    pub(crate) icon: (cpui::IconName, Option<cpui::Color>),
     pub(crate) meta: String,
     pub(crate) pinned: bool,
 }
 
 impl RowView {
     fn from_item(item: &HistoryItem) -> Self {
+        let preview = item.preview(240);
         Self {
             id: item.id,
-            preview: item.preview(240),
+            icon: crate::ui::content_icon::classify(&preview),
+            preview,
             meta: format!(
                 "{} · {} 次复制",
                 fmt_relative_time(item.last_copied_at),

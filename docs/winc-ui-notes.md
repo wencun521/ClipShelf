@@ -1,6 +1,6 @@
 # 从 Winc 学习桌面界面设计
 
-2026-12-13 · 阶段 3 调研与实施建议。当前界面见[界面设计](ui-design.md)，实测进度见 [MVP 测试矩阵](mvp-plan.md)。第 1 步已接入，部分实机行为待复核，见[窗口验证记录](mvp-plan.md#window-check)。主题和面板调整待实施。
+2026-12-13 · 阶段 3 调研与实施建议。当前界面见[界面设计](ui-design.md)，实测进度见 [MVP 测试矩阵](mvp-plan.md)。第 1 步已接入，部分实机行为待复核，见[窗口验证记录](mvp-plan.md#window-check)。面板已采用方案 A，见[离屏验证](mvp-plan.md#panel-a)。主题偏好待实施。
 
 优先解决双击启动多出终端、窗口标题重复两个问题。两者可以独立交付。保留 [ADR 0003](decisions/0003-ui-layout-and-detail-sheet.md) 的单列面板和右侧详情，沿用 CPUI 组件、列表虚拟化和行快照。
 

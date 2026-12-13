@@ -4,7 +4,7 @@ use cpui::{Color, IconName, Key, Ui};
 
 use crate::app::{Action, Filter, HistoryApp};
 
-const ROW_HEIGHT: f32 = 64.0;
+const ROW_HEIGHT: f32 = 66.0;
 
 impl HistoryApp {
     pub(crate) fn history(&mut self, ui: &mut Ui<'_>) {
@@ -15,15 +15,27 @@ impl HistoryApp {
         self.header(ui);
 
         let mut query_changed = false;
-        ui.row().w_fill().px(14).pb(8).children(|ui| {
-            query_changed = ui
-                .text_input(&mut self.query)
-                .placeholder("搜索剪贴板历史…")
-                .icon(IconName::Search)
-                .autofocus()
-                .clearable()
+        ui.row().w_fill().px(14).py(5).children(|ui| {
+            ui.row()
                 .w_fill()
-                .changed();
+                .h(40)
+                .items_center()
+                .px(10)
+                .rounded(10)
+                .bg(theme.muted)
+                .focus_within(|style| style.bg(theme.muted.mix(theme.accent, 0.05)))
+                .children(|ui| {
+                    query_changed = ui
+                        .text_input(&mut self.query)
+                        .unframed()
+                        .large()
+                        .placeholder("搜索剪贴板历史…")
+                        .icon(IconName::Search)
+                        .autofocus()
+                        .clearable()
+                        .w_fill()
+                        .changed();
+                });
         });
         if query_changed {
             self.selected = 0;
@@ -39,28 +51,33 @@ impl HistoryApp {
         ui.row()
             .w_fill()
             .px(14)
-            .pb(8)
+            .h(40)
             .gap(8)
             .items_center()
             .children(|ui| {
-                filter_changed = ui
-                    .segmented(&mut filter)
-                    .small()
+                let mut tabs_theme = theme;
+                tabs_theme.foreground = theme.accent;
+                filter_changed = ui.with_theme(tabs_theme, |ui| {
+                    ui.tabs(
+                        &mut filter,
+                        &[
+                            (Filter::All, format_args!("全部  {}", stats.0)),
+                            (Filter::Pinned, format_args!("置顶  {}", stats.1)),
+                        ],
+                    )
+                    .line()
                     .aria_label("筛选历史")
-                    .children(|group| {
-                        group
-                            .item(Filter::All, "全部")
-                            .badge(format_args!("{}", stats.0));
-                        group
-                            .item(Filter::Pinned, "置顶")
-                            .badge(format_args!("{}", stats.1));
-                    });
+                    .changed()
+                });
                 ui.spacer();
                 if has_more && ui.button("加载更多").small().ghost().clicked() {
                     load_more_clicked = true;
                 }
-                ui.text(format_args!("共 {total} 条")).muted().text_sm();
+                if !self.query.trim().is_empty() {
+                    ui.text(format_args!("共 {total} 条")).muted().text_sm();
+                }
             });
+        ui.separator();
         if filter_changed {
             self.filter = filter;
             self.selected = 0;
@@ -72,6 +89,9 @@ impl HistoryApp {
 
         let mut moved = false;
         let selecting = !self.detail_open && !ui.is_dialog_open("clear");
+        if selecting && ui.take_key(Key::Escape) {
+            ui.hide_window();
+        }
         if selecting && !self.items.is_empty() {
             let command = ui.input().command;
             let last = self.items.len() - 1;
@@ -90,9 +110,6 @@ impl HistoryApp {
                 } else {
                     action = Some(Action::Copy(id));
                 }
-            }
-            if ui.take_key(Key::Escape) {
-                ui.hide_window();
             }
         }
 
@@ -139,87 +156,128 @@ impl HistoryApp {
                         theme.background
                     };
 
-                    let mut container = ui.row().fill().px(14).gap(12).bg(background);
-                    if !is_selected {
-                        container = container.hover(|style| style.bg(theme.muted));
-                    }
+                    ui.row().fill().px(6).py(1).children(|ui| {
+                        let mut container = ui
+                            .row()
+                            .fill()
+                            .rounded(8)
+                            .items_center()
+                            .pr(8)
+                            .gap(12)
+                            .bg(background);
+                        if !is_selected {
+                            container = container.hover(|style| style.bg(theme.muted));
+                        }
 
-                    let (_, row_response) = container.children_with_response(|ui| {
-                        ui.column().w_fill().min_w(0).gap(3).children(|ui| {
-                            ui.text(&row.preview).line_clamp(2).w_fill();
-                            ui.row().items_center().gap(5).children(|ui| {
-                                if row.pinned {
-                                    ui.icon(IconName::Pin)
-                                        .size(12)
-                                        .text_color(theme.accent);
+                        let (_, row_response) = container.children_with_response(|ui| {
+                            let stripe = if is_selected {
+                                theme.accent
+                            } else {
+                                Color::hex(0).alpha(0.0)
+                            };
+                            ui.column()
+                                .w(3)
+                                .h_fill()
+                                .rounded(2)
+                                .bg(stripe)
+                                .children(|_| {});
+                            let (icon, tint) = row.icon;
+                            // 让接近背景色的色值图标仍有可辨识的轮廓。
+                            let ink = tint.map_or(theme.foreground, |color| {
+                                color.mix(theme.foreground, 0.32)
+                            });
+                            ui.icon(icon).size(20).text_color(ink);
+                            ui.column()
+                                .w_fill()
+                                .min_w(0)
+                                .gap(3)
+                                .justify_center()
+                                .children(|ui| {
+                                    ui.text(&row.preview)
+                                        .text_size(15)
+                                        .line_height(19)
+                                        .line_clamp(2)
+                                        .w_fill();
+                                    ui.text(&row.meta).muted().text_size(12);
+                                });
+
+                            // 固定宽度，悬停时操作出现也不会让预览文字跳动。
+                            ui.row().w(118).items_center().gap(2).children(|ui| {
+                                ui.spacer();
+                                if row.pinned && !show_actions {
+                                    ui.icon(IconName::Pin).size(17).text_color(theme.accent);
                                 }
-                                ui.text(&row.meta).muted().text_sm();
+                                if show_actions {
+                                    if ui
+                                        .button("详情")
+                                        .icon(IconName::Eye)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label("详情")
+                                        .tooltip("详情")
+                                        .clicked()
+                                    {
+                                        open_detail = Some(row.id);
+                                    }
+                                    if ui
+                                        .button("复制")
+                                        .icon(IconName::Copy)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label("复制")
+                                        .tooltip("复制")
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Copy(row.id));
+                                    }
+                                    let pin =
+                                        ui.button("置顶").icon(IconName::Pin).icon_only().small();
+                                    let pin = if row.pinned {
+                                        pin.primary()
+                                    } else {
+                                        pin.ghost()
+                                    };
+                                    if pin
+                                        .aria_label(if row.pinned {
+                                            "取消置顶"
+                                        } else {
+                                            "置顶"
+                                        })
+                                        .tooltip(if row.pinned { "取消置顶" } else { "置顶" })
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Pin(row.id, !row.pinned));
+                                    }
+                                    if ui
+                                        .button("删除")
+                                        .icon(IconName::Trash)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label("删除")
+                                        .tooltip("删除")
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Delete(row.id));
+                                    }
+                                }
                             });
                         });
 
-                        // 固定宽度，悬停时操作出现也不会让预览文字跳动。
-                        ui.row().w(118).items_center().gap(1).children(|ui| {
-                            if show_actions {
-                                if ui
-                                    .button("详情")
-                                    .icon(IconName::Eye)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label("详情")
-                                    .tooltip("详情")
-                                    .clicked()
-                                {
-                                    open_detail = Some(row.id);
-                                }
-                                if ui
-                                    .button("复制")
-                                    .icon(IconName::Copy)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label("复制")
-                                    .tooltip("复制")
-                                    .clicked()
-                                {
-                                    action = Some(Action::Copy(row.id));
-                                }
-                                if ui
-                                    .button("置顶")
-                                    .icon(IconName::Pin)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label(if row.pinned { "取消置顶" } else { "置顶" })
-                                    .tooltip(if row.pinned { "取消置顶" } else { "置顶" })
-                                    .clicked()
-                                {
-                                    action = Some(Action::Pin(row.id, !row.pinned));
-                                }
-                                if ui
-                                    .button("删除")
-                                    .icon(IconName::Trash)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label("删除")
-                                    .tooltip("删除")
-                                    .clicked()
-                                {
-                                    action = Some(Action::Delete(row.id));
-                                }
-                            }
-                        });
+                        if row_response.hovered() {
+                            hovered_now = Some(index);
+                        }
+                        if row_response.double_clicked()
+                            && action.is_none()
+                            && open_detail.is_none()
+                        {
+                            action = Some(Action::Paste(row.id));
+                        } else if row_response.clicked() {
+                            clicked_row = Some(index);
+                        }
                     });
-
-                    if row_response.hovered() {
-                        hovered_now = Some(index);
-                    }
-                    if row_response.double_clicked() && action.is_none() && open_detail.is_none() {
-                        action = Some(Action::Paste(row.id));
-                    } else if row_response.clicked() {
-                        clicked_row = Some(index);
-                    }
                 });
 
             self.hovered_row = hovered_now;
@@ -243,53 +301,48 @@ impl HistoryApp {
         // 借用详情而不是每帧克隆正文；字符数、行数和相对时间在打开时已算好。
         let mut sheet_action: Option<Action> = None;
         if let Some(item) = self.detail_item.as_ref() {
-            let pin_label = if item.is_pinned { "取消置顶" } else { "置顶" };
+            let pin_label = if item.is_pinned {
+                "取消置顶"
+            } else {
+                "置顶"
+            };
             let detail_time = self.detail_time.as_str();
             let chars = self.detail_chars;
             let lines = self.detail_lines;
-            let _ = ui
-                .sheet("detail")
-                .title("详情")
-                .size(408)
-                .children(|ui| {
-                    ui.column().h_fill().w_fill().gap(10).children(|ui| {
-                        ui.row().gap(6).children(|ui| {
-                            ui.badge(format_args!("{} 次复制", item.copy_count));
-                            ui.badge(detail_time);
-                            ui.badge(format_args!("{chars} 字符 · {lines} 行"));
+            let _ = ui.sheet("detail").title("详情").size(408).children(|ui| {
+                ui.column().h_fill().w_fill().gap(10).children(|ui| {
+                    ui.row().gap(6).children(|ui| {
+                        ui.badge(format_args!("{} 次复制", item.copy_count));
+                        ui.badge(detail_time);
+                        ui.badge(format_args!("{chars} 字符 · {lines} 行"));
+                    });
+                    ui.scroll()
+                        .fill()
+                        .w_fill()
+                        .bordered()
+                        .rounded_md()
+                        .bg_muted()
+                        .p(12)
+                        .children(|ui| {
+                            ui.text(&item.content)
+                                .text_size(13.0)
+                                .line_height(20.0)
+                                .selectable();
                         });
-                        ui.scroll()
-                            .fill()
-                            .w_fill()
-                            .bordered()
-                            .rounded_md()
-                            .bg_muted()
-                            .p(12)
-                            .children(|ui| {
-                                ui.text(&item.content)
-                                    .text_size(13.0)
-                                    .line_height(20.0)
-                                    .selectable();
-                            });
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            if ui
-                                .button("复制")
-                                .icon(IconName::Copy)
-                                .primary()
-                                .clicked()
-                            {
-                                sheet_action = Some(Action::Copy(item.id));
-                            }
-                            if ui.button(pin_label).icon(IconName::Pin).outline().clicked() {
-                                sheet_action = Some(Action::Pin(item.id, !item.is_pinned));
-                            }
-                            ui.spacer();
-                            if ui.button("删除").icon(IconName::Trash).ghost().clicked() {
-                                sheet_action = Some(Action::Delete(item.id));
-                            }
-                        });
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        if ui.button("复制").icon(IconName::Copy).primary().clicked() {
+                            sheet_action = Some(Action::Copy(item.id));
+                        }
+                        if ui.button(pin_label).icon(IconName::Pin).outline().clicked() {
+                            sheet_action = Some(Action::Pin(item.id, !item.is_pinned));
+                        }
+                        ui.spacer();
+                        if ui.button("删除").icon(IconName::Trash).ghost().clicked() {
+                            sheet_action = Some(Action::Delete(item.id));
+                        }
                     });
                 });
+            });
         }
         if let Some(sheet_action) = sheet_action {
             ui.close_dialog("detail");
@@ -319,7 +372,6 @@ impl HistoryApp {
 
     fn header(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        let wide = ui.window_size().0 >= 560.0;
         ui.row()
             .w_fill()
             .drag_window()
@@ -331,8 +383,8 @@ impl HistoryApp {
             .items_center()
             .children(|ui| {
                 ui.row()
-                    .w(30)
-                    .h(30)
+                    .w(26)
+                    .h(26)
                     .center()
                     .bg(theme.accent)
                     .rounded(8)
@@ -342,7 +394,10 @@ impl HistoryApp {
                             .text_color(Color::hex(0xffffff));
                     });
 
-                ui.text("剪贴板历史").font_semibold();
+                ui.text("剪贴板历史")
+                    .text_size(15)
+                    .font_semibold()
+                    .tooltip(format_args!("{} 呼出", self.shortcut));
                 if self.paused {
                     ui.text("●").text_color(theme.warning).text_sm();
                     ui.text("已暂停").muted().text_sm();
@@ -352,14 +407,13 @@ impl HistoryApp {
                 }
 
                 ui.spacer();
-                if wide {
-                    ui.text(format_args!("{} 呼出", self.shortcut))
-                        .muted()
-                        .text_sm();
-                }
 
                 if ui
-                    .button(if self.paused { "恢复记录" } else { "暂停记录" })
+                    .button(if self.paused {
+                        "恢复记录"
+                    } else {
+                        "暂停记录"
+                    })
                     .icon(if self.paused {
                         IconName::Play
                     } else {
@@ -368,8 +422,16 @@ impl HistoryApp {
                     .icon_only()
                     .small()
                     .ghost()
-                    .aria_label(if self.paused { "恢复记录" } else { "暂停记录" })
-                    .tooltip(if self.paused { "恢复记录" } else { "暂停记录" })
+                    .aria_label(if self.paused {
+                        "恢复记录"
+                    } else {
+                        "暂停记录"
+                    })
+                    .tooltip(if self.paused {
+                        "恢复记录"
+                    } else {
+                        "暂停记录"
+                    })
                     .clicked()
                 {
                     self.toggle_pause();
@@ -431,38 +493,44 @@ impl HistoryApp {
     }
 
     fn footer(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
+        let feedback = !matches!(self.status.as_str(), "监听中" | "已暂停记录" | "");
+        let compact = feedback && (ui.window_size().0 < 560.0 || self.status.chars().count() > 18);
         ui.separator();
         ui.row()
             .w_fill()
             .px(14)
             .py(9)
-            .gap(8)
+            .gap(6)
             .items_center()
             .children(|ui| {
-                let dot = if self.paused {
-                    theme.warning
+                if feedback {
+                    ui.text(&self.status)
+                        .muted()
+                        .text_sm()
+                        .w_fill()
+                        .truncate()
+                        .tooltip(&self.status);
                 } else {
-                    theme.success
-                };
-                ui.text("●").text_color(dot).text_sm();
-                ui.text(&self.status)
-                    .muted()
-                    .text_sm()
-                    .w(150)
-                    .truncate();
-                ui.spacer();
-
-                ui.kbd("↑");
-                ui.kbd("↓");
-                ui.text("选择").muted().text_sm();
-                ui.text("·").muted().text_sm();
-                ui.kbd("Enter");
-                ui.text("复制").muted().text_sm();
-                ui.text("·").muted().text_sm();
-                ui.kbd("Ctrl");
-                ui.kbd("Enter");
-                ui.text("详情").muted().text_sm();
+                    ui.kbd("↑");
+                    ui.kbd("↓");
+                    ui.text("选择").muted().text_sm();
+                    ui.spacer();
+                }
+                if !compact {
+                    ui.kbd("Enter");
+                    ui.text("复制").muted().text_sm();
+                    if !feedback {
+                        ui.spacer();
+                    }
+                    ui.kbd("Ctrl");
+                    ui.kbd("Enter");
+                    ui.text("详情").muted().text_sm();
+                    if !feedback {
+                        ui.spacer();
+                    }
+                }
+                ui.kbd("Esc");
+                ui.text("隐藏").muted().text_sm();
             });
     }
 }
