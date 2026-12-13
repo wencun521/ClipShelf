@@ -64,7 +64,7 @@ fn prepare() -> Result<(Session, mpsc::Receiver<AppEvent>, event::EventSender), 
     let conn = database::open(&path)?;
 
     let (command_tx, command_rx) = mpsc::channel();
-    thread::spawn(move || database::run(conn, command_rx));
+    thread::spawn(move || database::run(conn, path, command_rx));
 
     let (event_tx, event_rx) = mpsc::channel();
     infrastructure::windows::clipboard::spawn(event_tx.clone());

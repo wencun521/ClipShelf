@@ -88,10 +88,8 @@ impl HistoryApp {
         }
 
         let mut moved = false;
-        // 首次隐私提示也是模态弹层：打开时同样不能抢走列表的 Esc、方向键和 Enter。
-        let selecting = !self.detail_open
-            && !ui.is_dialog_open("clear")
-            && !ui.is_dialog_open("privacy");
+        // 隐私提示是模态弹层：打开时不能抢走它的 Esc，也不能让方向键和 Enter 落到列表。
+        let selecting = !self.detail_open && !ui.is_dialog_open("privacy");
         if selecting && ui.take_key(Key::Escape) {
             ui.hide_window();
         }
@@ -356,18 +354,6 @@ impl HistoryApp {
             self.detail_open = false;
         }
 
-        let confirmed = ui
-            .alert_dialog("clear", "清空历史？")
-            .description("将删除所有非置顶记录，置顶记录会保留。此操作无法撤销。")
-            .confirm("清空非置顶")
-            .cancel("取消")
-            .danger()
-            .confirmed();
-        if confirmed {
-            ui.close_dialog("clear");
-            self.perform(Action::Clear, ui);
-        }
-
         // 首次启动的隐私提示：确认或关闭后写入标记，之后不再出现。
         if self.privacy_pending {
             let ack = ui.dialog("privacy").title("开始使用前").children(|ui| {
@@ -475,19 +461,6 @@ impl HistoryApp {
                     .clicked()
                 {
                     self.toggle_pause();
-                }
-                if ui
-                    .button("清空历史")
-                    .icon(IconName::Trash)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .disabled(self.items.is_empty())
-                    .aria_label("清空历史")
-                    .tooltip("清空历史")
-                    .clicked()
-                {
-                    ui.open_dialog("clear");
                 }
                 if ui
                     .button("设置")

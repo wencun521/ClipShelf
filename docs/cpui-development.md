@@ -21,7 +21,7 @@
 
 CPUI 用 CPU 绘制即时模式界面。应用把查询词、筛选、选中项和记录等保存在 `HistoryApp` 中，`App::ui` 根据这些值声明组件。空闲时框架可以停止绘制。**一次输入或布局变化可能让同一帧的 `ui()` 运行两次**，交互结果只在第一遍返回。详见[入门指南第 3 节](https://cpui.io/zh-cn/guides/guide/)。
 
-以清空历史为例，按钮负责打开确认框。每次绘制都声明确认框，只有用户确认时才发出删除动作。下面摘自现有逻辑，省略样式。
+以清空历史为例（当前入口在设置页「存储」），按钮负责打开确认框。每次绘制都声明确认框，只有用户确认时才发出删除动作。下面摘自现有逻辑，省略样式。
 
 ```rust
 let confirmed = ui.alert_dialog("clear", "清空历史？")
@@ -76,12 +76,15 @@ if confirmed {
 
 当前默认跟随系统外观，设置页「外观」可切换跟随系统／浅色／深色并持久化。设置页是独立页面：左侧 `sidebar_item` 分类导航，右侧为对应设置区。CPUI 的侧边栏条目用 `theme.muted` 画选中和悬停底色；若侧边栏容器也使用 `muted`，选中态会与背景重合，需通过 `ui.with_theme` 给条目主题的 `muted` 混入少量强调色。全局快捷键已支持录制与持久化（`settings.shortcut`，默认 `mod-shift-v`）：录制时先注销旧快捷键，从 `ui.input().shortcuts` 读取组合键，注册成功才保存；取消或离开设置页恢复旧快捷键。主题偏好存于 `settings.appearance`（`system`／`light`／`dark`），启动时用 `Options::appearance` 恢复，切换时调用 `ui.set_appearance` 并写入设置。
 
+「存储」分类展示数据库路径，用 `FileDialog::open_folder` 选择目标文件夹，结果由 `file_dialog_outcome` 在后续帧返回；迁移走 `Session::move_database`，由存储线程执行 `VACUUM INTO`、写 `config.txt` 并热切换连接。清空历史的确认框也在这里声明，避免历史页再保留第二套弹层入口。
+
 | 需求 | CPUI 0.3.0 接入点 | 应用负责的部分 |
 | --- | --- | --- |
 | 启动时恢复主题 | `Options::appearance` | 启动前读取偏好，缺失或无法识别时用 `Appearance::System` |
 | 运行时切换 | `ui.set_appearance(...)` | 映射 `System`、`Light`、`Dark`，保存选择，重启验证 |
 | 自定义强调色 | `ui.set_themes(light, dark)` | 同时配置浅色和深色，检查选中行、悬停、图标和错误文字的对比度 |
 | 修改全局快捷键 | `Shortcut::parse`、`GlobalShortcuts` | 区分解析失败与系统注册失败。失败时确保旧快捷键仍可用，并保留托盘入口 |
+| 选择数据库位置 | `FileDialog::open_folder`、`file_dialog_outcome` | 校验目标是否已有 `history.db`，迁移后保存 `config.txt`，失败时保留原库可用 |
 
 设置表单可用临时值支持取消。预览主题时记住原值，取消时恢复。持久化通过现有存储线程处理，保存失败应明确提示。图标按钮沿用列表的 `aria_label` 和 `tooltip`。参考[主题指南](https://cpui.io/zh-cn/guides/theming/)与[无障碍指南](https://cpui.io/zh-cn/guides/accessibility/)。
 

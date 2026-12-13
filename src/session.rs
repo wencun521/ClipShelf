@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 
 use chrono::Datelike;
@@ -123,6 +124,18 @@ impl Session {
         match self.call(|reply| Command::SetSetting {
             key: key.to_string(),
             value: value.to_string(),
+            reply,
+        })? {
+            Reply::Done { .. } => Ok(()),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    /// 把现有记录迁移到新位置并立即切换到新数据库。
+    pub fn move_database(&self, target: &Path) -> Result<(), String> {
+        match self.call(|reply| Command::MoveDatabase {
+            target: target.to_path_buf(),
             reply,
         })? {
             Reply::Done { .. } => Ok(()),

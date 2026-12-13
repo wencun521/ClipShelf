@@ -1,5 +1,6 @@
 //! CPUI 应用：历史窗口、托盘、全局快捷键、单实例，以及剪贴板事件汇入。
 
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use cpui::{App, AppControl, Appearance, Options, Shortcut, Ui, Waker, Window};
@@ -50,6 +51,7 @@ pub(crate) enum Filter {
 pub(crate) enum SettingsSection {
     Shortcut,
     Capacity,
+    Storage,
     Startup,
     Appearance,
     About,
@@ -112,6 +114,10 @@ pub struct HistoryApp {
     /// 主题偏好与保存反馈；启动时从设置表恢复。
     pub(crate) appearance: Appearance,
     pub(crate) appearance_status: String,
+    /// 存储设置：当前数据库位置、是否由环境变量固定，以及改动反馈。
+    pub(crate) storage_path: String,
+    pub(crate) storage_locked: bool,
+    pub(crate) storage_status: String,
     /// 首次启动时是否还需要展示隐私提示。
     pub(crate) privacy_pending: bool,
     pub(crate) shortcut_status: String,
@@ -184,6 +190,9 @@ impl HistoryApp {
             autostart_status: String::new(),
             appearance: setup.appearance,
             appearance_status: String::new(),
+            storage_path: String::new(),
+            storage_locked: false,
+            storage_status: String::new(),
             privacy_pending,
             shortcut_status: String::new(),
             tray: None,
@@ -417,6 +426,9 @@ impl HistoryApp {
         self.capacity_status.clear();
         self.autostart_status.clear();
         self.appearance_status.clear();
+        self.storage_status.clear();
+        self.storage_path = database::db_path().display().to_string();
+        self.storage_locked = database::path_is_overridden();
         self.capacity = self
             .session
             .setting(CAPACITY_SETTING)
@@ -573,6 +585,22 @@ impl HistoryApp {
             Ok(()) => format!("已切换为「{}」，重启后保持。", appearance_label(appearance)),
             Err(err) => format!("已切换，但保存失败：{err}"),
         };
+    }
+
+    /// 把数据库迁移到 `target` 并立即切换；结果写入存储分类的反馈。
+    pub(crate) fn relocate_storage(&mut self, target: PathBuf) {
+        if target == database::db_path() {
+            self.storage_status = "数据库已经在该位置。".into();
+            return;
+        }
+        match self.session.move_database(&target) {
+            Ok(()) => {
+                self.storage_path = target.display().to_string();
+                self.storage_status = format!("已迁移并切换到 {}", self.storage_path);
+                self.refresh();
+            }
+            Err(err) => self.storage_status = format!("切换失败：{err}"),
+        }
     }
 
     /// 隐私提示确认后写入标记，之后不再出现。

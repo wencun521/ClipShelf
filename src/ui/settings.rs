@@ -1,8 +1,9 @@
 //! 设置页：左侧分类导航，右侧设置区。
 
-use cpui::{Appearance, IconName, Key, KeyCode, Shortcut, Ui};
+use cpui::{Appearance, FileDialog, FileDialogOutcome, IconName, Key, KeyCode, Shortcut, Ui};
 
-use crate::app::{CAPACITY_MAX, CAPACITY_MIN, HistoryApp, SettingsSection};
+use crate::app::{Action, CAPACITY_MAX, CAPACITY_MIN, HistoryApp, SettingsSection};
+use crate::infrastructure::database;
 
 impl HistoryApp {
     /// 录制中先于其它控件读取按键：Esc 取消录制，而不是返回历史页。
@@ -36,7 +37,8 @@ impl HistoryApp {
         let mut leave = false;
         if self.capturing_shortcut {
             self.capture_shortcut(ui);
-        } else if ui.take_key(Key::Escape) {
+        } else if !ui.is_dialog_open("clear") && ui.take_key(Key::Escape) {
+            // 清空确认打开时，Esc 留给弹层关闭，不退出设置页。
             leave = true;
         }
         if self.settings_header(ui) {
@@ -58,10 +60,15 @@ impl HistoryApp {
         let autostart_status = self.autostart_status.clone();
         let mut appearance = self.appearance;
         let appearance_status = self.appearance_status.clone();
+        let storage_path = self.storage_path.clone();
+        let storage_locked = self.storage_locked;
+        let storage_status = self.storage_status.clone();
+        let at_default_storage = storage_path == database::default_db_path().display().to_string();
         let stats = self.stats;
         let (mut begin, mut cancel, mut reset) = (false, false, false);
         let (mut save_capacity, mut toggle_autostart) = (false, false);
         let mut save_appearance = false;
+        let (mut pick_folder, mut reset_location) = (false, false);
 
         ui.row().w_fill().fill().children(|ui| {
             ui.column()
@@ -78,6 +85,8 @@ impl HistoryApp {
                             .icon(IconName::Keyboard);
                         ui.sidebar_item(&mut section, SettingsSection::Capacity, "容量")
                             .icon(IconName::Database);
+                        ui.sidebar_item(&mut section, SettingsSection::Storage, "存储")
+                            .icon(IconName::HardDrive);
                         ui.sidebar_item(&mut section, SettingsSection::Startup, "启动")
                             .icon(IconName::Power);
                         ui.sidebar_item(&mut section, SettingsSection::Appearance, "外观")
@@ -195,6 +204,69 @@ impl HistoryApp {
                                 .muted()
                                 .text_sm();
                         }
+                        SettingsSection::Storage => {
+                            ui.text("存储").text_size(18).font_semibold();
+                            ui.text("历史记录保存在本机 SQLite 数据库，不上传网络。更改位置会迁移现有记录并立即切换。")
+                                .muted()
+                                .text_sm();
+
+                            ui.text(&storage_path)
+                                .text_sm()
+                                .selectable()
+                                .w_fill()
+                                .truncate()
+                                .tooltip(&storage_path);
+
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                if ui
+                                    .button("更改位置…")
+                                    .small()
+                                    .outline()
+                                    .disabled(storage_locked)
+                                    .clicked()
+                                {
+                                    pick_folder = true;
+                                }
+                                if ui
+                                    .button("使用默认位置")
+                                    .small()
+                                    .ghost()
+                                    .disabled(storage_locked || at_default_storage)
+                                    .clicked()
+                                {
+                                    reset_location = true;
+                                }
+                            });
+
+                            if storage_locked {
+                                ui.text("当前由 CLIPBOARD_HISTORY_DB 环境变量指定，设置页不能修改。")
+                                    .muted()
+                                    .text_sm();
+                            } else {
+                                ui.text("建议使用本地磁盘；云同步目录可能造成数据库锁冲突。")
+                                    .muted()
+                                    .text_sm();
+                            }
+                            if !storage_status.is_empty() {
+                                ui.text(&storage_status).text_sm().text_color(theme.accent);
+                            }
+
+                            ui.separator();
+
+                            ui.text("清空历史").font_semibold();
+                            ui.text("删除所有非置顶记录，置顶记录和设置会保留。此操作无法撤销。")
+                                .muted()
+                                .text_sm();
+                            ui.row().w_fill().items_center().children(|ui| {
+                                if ui.button("清空非置顶记录…").small().danger().clicked() {
+                                    ui.open_dialog("clear");
+                                }
+                                ui.spacer();
+                                ui.text(format_args!("当前 {} 条 · 置顶 {}", stats.0, stats.1))
+                                    .muted()
+                                    .text_sm();
+                            });
+                        }
                         SettingsSection::Startup => {
                             ui.text("启动").text_size(18).font_semibold();
                             ui.text("登录 Windows 后自动在托盘运行，不弹出历史窗口。")
@@ -268,15 +340,12 @@ impl HistoryApp {
                             ui.separator();
 
                             ui.text("数据库").font_semibold();
-                            let path = crate::infrastructure::database::db_path()
-                                .display()
-                                .to_string();
-                            ui.text(&path)
+                            ui.text(&storage_path)
                                 .text_sm()
                                 .selectable()
                                 .w_fill()
                                 .truncate()
-                                .tooltip(&path);
+                                .tooltip(&storage_path);
                             ui.text("所有记录只保存在本机，不上传网络。").muted().text_sm();
 
                             ui.separator();
@@ -298,6 +367,27 @@ impl HistoryApp {
         // 加减与输入改的是本帧副本，回写后下一帧才会显示新值；落库仍等「保存」。
         self.capacity = capacity;
         self.appearance = appearance;
+
+        if pick_folder {
+            let mut dialog = FileDialog::open_folder().title("选择数据库保存位置");
+            if let Some(parent) = std::path::Path::new(&self.storage_path).parent() {
+                dialog = dialog.directory(parent);
+            }
+            ui.show_file_dialog("storage-location", dialog);
+        }
+        match ui.file_dialog_outcome("storage-location") {
+            Some(FileDialogOutcome::Chosen([folder])) => {
+                self.relocate_storage(folder.join("history.db"));
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.storage_status = "系统无法打开文件夹选择对话框。".into();
+            }
+            _ => {}
+        }
+        if reset_location {
+            self.relocate_storage(database::default_db_path());
+        }
+
         if save_capacity {
             self.apply_capacity(capacity);
         }
@@ -306,6 +396,19 @@ impl HistoryApp {
         }
         if toggle_autostart {
             self.apply_autostart(autostart);
+        }
+        // 清空历史只在设置页确认；确认后把操作结果留在存储分类里。
+        let confirmed = ui
+            .alert_dialog("clear", "清空历史？")
+            .description("将删除所有非置顶记录，置顶记录会保留。此操作无法撤销。")
+            .confirm("清空非置顶")
+            .cancel("取消")
+            .danger()
+            .confirmed();
+        if confirmed {
+            ui.close_dialog("clear");
+            self.perform(Action::Clear, ui);
+            self.storage_status = self.status.clone();
         }
         if begin {
             self.begin_capture();

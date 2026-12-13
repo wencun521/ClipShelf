@@ -45,7 +45,8 @@ fn run_with(path: &PathBuf) -> Result<(), String> {
 
     let conn = database::open(path).map_err(|e| e.to_string())?;
     let (command_tx, command_rx) = channel();
-    let storage = thread::spawn(move || database::run(conn, command_rx));
+    let db_path = path.clone();
+    let storage = thread::spawn(move || database::run(conn, db_path, command_rx));
     let mut session = Session::new(command_tx);
 
     let (event_tx, event_rx) = channel();

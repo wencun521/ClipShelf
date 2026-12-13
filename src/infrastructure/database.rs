@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::domain::HistoryItem;
 use crate::domain::service::{content_hash, is_recordable};
+use crate::infrastructure::config;
 
 pub const DEFAULT_CAPACITY: i64 = 1_000;
 
@@ -66,6 +67,11 @@ pub enum Command {
         value: String,
         reply: Sender<Reply>,
     },
+    /// 把现有数据库迁移到 `target` 并立即切换，成功后旧文件被删除。
+    MoveDatabase {
+        target: PathBuf,
+        reply: Sender<Reply>,
+    },
     Shutdown,
 }
 
@@ -106,12 +112,19 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 }
 
 /// 存储线程入口：持有连接，顺序执行命令，直到收到 `Shutdown` 或发送端断开。
-pub fn run(conn: Connection, rx: Receiver<Command>) {
-    let mut conn = conn;
+///
+/// `path` 是当前数据库位置；迁移成功后随之更新，供下一次迁移使用。
+pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
+    let mut conn = Some(conn);
+    macro_rules! db {
+        () => {
+            conn.as_ref().expect("数据库连接")
+        };
+    }
     while let Ok(command) = rx.recv() {
         match command {
             Command::Upsert { text, reply } => {
-                respond(reply, upsert(&mut conn, &text));
+                respond(reply, upsert(conn.as_mut().expect("数据库连接"), &text));
             }
             Command::List {
                 offset,
@@ -119,7 +132,7 @@ pub fn run(conn: Connection, rx: Receiver<Command>) {
                 pinned_only,
                 reply,
             } => {
-                respond(reply, list(&conn, offset, limit, pinned_only));
+                respond(reply, list(db!(), offset, limit, pinned_only));
             }
             Command::Search {
                 query,
@@ -128,46 +141,155 @@ pub fn run(conn: Connection, rx: Receiver<Command>) {
                 pinned_only,
                 reply,
             } => {
-                respond(reply, search(&conn, &query, offset, limit, pinned_only));
+                respond(reply, search(db!(), &query, offset, limit, pinned_only));
             }
             Command::Get { id, reply } => {
-                respond(reply, get(&conn, id).map(Reply::Item));
+                respond(reply, get(db!(), id).map(Reply::Item));
             }
             Command::SetPinned { id, pinned, reply } => {
-                respond(reply, set_pinned(&conn, id, pinned).map(|affected| Reply::Done { affected }));
-            }
-            Command::Delete { id, reply } => {
-                respond(reply, delete(&conn, id).map(|affected| Reply::Done { affected }));
-            }
-            Command::Clear { include_pinned, reply } => {
                 respond(
                     reply,
-                    clear(&conn, include_pinned).map(|affected| Reply::Done { affected }),
+                    set_pinned(db!(), id, pinned).map(|affected| Reply::Done { affected }),
+                );
+            }
+            Command::Delete { id, reply } => {
+                respond(
+                    reply,
+                    delete(db!(), id).map(|affected| Reply::Done { affected }),
+                );
+            }
+            Command::Clear {
+                include_pinned,
+                reply,
+            } => {
+                respond(
+                    reply,
+                    clear(db!(), include_pinned).map(|affected| Reply::Done { affected }),
                 );
             }
             Command::Trim { reply } => {
                 respond(
                     reply,
-                    trim(&conn).map(|affected| Reply::Done { affected }),
+                    trim(db!()).map(|affected| Reply::Done { affected }),
                 );
             }
             Command::Count { reply } => {
-                respond(reply, count(&conn).map(Reply::Count));
+                respond(reply, count(db!()).map(Reply::Count));
             }
             Command::Counts { reply } => {
-                respond(reply, counts(&conn).map(|(total, pinned)| Reply::Counts { total, pinned }));
+                respond(reply, counts(db!()).map(|(total, pinned)| Reply::Counts { total, pinned }));
             }
             Command::Setting { key, reply } => {
-                respond(reply, get_setting(&conn, &key).map(Reply::Setting));
+                respond(reply, get_setting(db!(), &key).map(Reply::Setting));
             }
             Command::SetSetting { key, value, reply } => {
                 respond(
                     reply,
-                    set_setting(&conn, &key, &value).map(|()| Reply::Done { affected: 1 }),
+                    set_setting(db!(), &key, &value).map(|()| Reply::Done { affected: 1 }),
                 );
+            }
+            Command::MoveDatabase { target, reply } => {
+                let current = conn.take().expect("数据库连接");
+                let from = path.clone();
+                match relocate(current, &from, &target, config::set_database_path) {
+                    Ok(new_conn) => {
+                        conn = Some(new_conn);
+                        path = target;
+                        respond(reply, Ok(Reply::Done { affected: 1 }));
+                    }
+                    Err((Some(old), err)) => {
+                        conn = Some(old);
+                        respond(reply, Err(err));
+                    }
+                    Err((None, err)) => {
+                        // 新位置与原位置都无法打开：存储线程停止，调用方会收到“存储线程已停止”。
+                        respond(reply, Err(err));
+                        break;
+                    }
+                }
             }
             Command::Shutdown => break,
         }
+    }
+}
+
+/// 把 `conn` 复制到 `target`，保存位置后在新位置打开；失败时尽量保留原连接。
+///
+/// `save` 负责持久化位置，便于测试替换成不写磁盘的实现。
+fn relocate(
+    conn: Connection,
+    from: &Path,
+    target: &Path,
+    mut save: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<Connection, (Option<Connection>, String)> {
+    if path_is_overridden() {
+        return Err((
+            Some(conn),
+            "数据库位置由 CLIPBOARD_HISTORY_DB 指定，不能在设置页修改".into(),
+        ));
+    }
+    if from == target {
+        return Err((Some(conn), "数据库已经在该位置".into()));
+    }
+    if target.exists() {
+        return Err((
+            Some(conn),
+            format!("{} 已存在，请换一个文件夹", target.display()),
+        ));
+    }
+    if let Some(parent) = target.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        return Err((Some(conn), format!("无法创建目录：{err}")));
+    }
+    if let Err(err) = copy_database(&conn, target) {
+        let _ = std::fs::remove_file(target);
+        return Err((Some(conn), err));
+    }
+    if let Err(err) = save(target) {
+        let _ = std::fs::remove_file(target);
+        return Err((Some(conn), format!("无法保存位置设置：{err}")));
+    }
+    drop(conn);
+    match open(target) {
+        Ok(new_conn) => {
+            remove_database_files(from);
+            Ok(new_conn)
+        }
+        Err(err) => {
+            // 新库打不开时回到原位置，避免应用失去存储。
+            let _ = save(from);
+            remove_database_files(target);
+            match open(from) {
+                Ok(old) => Err((Some(old), format!("无法打开新位置：{err}"))),
+                Err(reopen) => Err((
+                    None,
+                    format!("无法打开新位置（{err}），原数据库也无法重新打开：{reopen}"),
+                )),
+            }
+        }
+    }
+}
+
+/// 合并 WAL 后复制到新文件；`target` 必须不存在。
+fn copy_database(conn: &Connection, target: &Path) -> Result<(), String> {
+    let _: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .map_err(to_msg)?;
+    let target_text = target
+        .to_str()
+        .ok_or_else(|| "目标路径不是有效的 Unicode".to_string())?;
+    conn.execute("VACUUM INTO ?1", params![target_text])
+        .map_err(to_msg)?;
+    Ok(())
+}
+
+fn remove_database_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut side = path.as_os_str().to_os_string();
+        side.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(side));
     }
 }
 
@@ -207,12 +329,21 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// 数据库位置的优先级：环境变量（自检/测试）> 用户配置 > 默认目录。
 pub fn db_path() -> PathBuf {
-    if let Ok(path) = std::env::var("CLIPBOARD_HISTORY_DB") {
+    if let Some(path) = std::env::var_os("CLIPBOARD_HISTORY_DB") {
         return PathBuf::from(path);
     }
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(base).join("clipboard-history").join("history.db")
+    config::database_path().unwrap_or_else(default_db_path)
+}
+
+pub fn default_db_path() -> PathBuf {
+    config::base_dir().join("history.db")
+}
+
+/// 环境变量指定位置时，设置页不提供修改入口。
+pub fn path_is_overridden() -> bool {
+    std::env::var_os("CLIPBOARD_HISTORY_DB").is_some()
 }
 
 fn now() -> i64 {
@@ -599,5 +730,33 @@ mod tests {
             get_setting(&conn, "shortcut").unwrap().as_deref(),
             Some("mod-alt-x")
         );
+    }
+
+    #[test]
+    fn relocating_moves_records_and_removes_old_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboard-move-test-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let from = dir.join("old.db");
+        let to = dir.join("nested/new.db");
+        let mut conn = open(&from).unwrap();
+        upsert(&mut conn, "迁移内容").unwrap();
+
+        let mut saved = None;
+        let conn = relocate(conn, &from, &to, |path| {
+            saved = Some(path.to_path_buf());
+            Ok(())
+        })
+        .expect("迁移应成功");
+
+        assert_eq!(saved.as_deref(), Some(to.as_path()));
+        assert!(!from.exists());
+        assert!(to.exists());
+        assert_eq!(count(&conn).unwrap(), 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
