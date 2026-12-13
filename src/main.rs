@@ -141,15 +141,15 @@ fn run_console() -> Result<(), Box<dyn Error>> {
 
     println!("ClipShelf · 控制台模式");
     println!("数据库：{}", database::db_path().display());
-    println!("监听已启动。复制任意文本试试，输入 help 查看命令。\n");
+    println!("监听已启动。复制文本、图片或文件试试，输入 help 查看命令。\n");
 
     while let Ok(event) = event_rx.recv() {
         match event {
-            AppEvent::Clipboard { text, seq } => {
-                if session.is_internal_write(seq, &text) || text.is_empty() {
+            AppEvent::Clipboard { content, seq } => {
+                if content.is_empty() || session.is_internal_write(seq, &content) {
                     continue;
                 }
-                match session.upsert(&text) {
+                match session.upsert(&content) {
                     Ok(Reply::Upserted {
                         item,
                         is_new,

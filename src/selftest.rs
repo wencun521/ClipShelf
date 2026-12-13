@@ -1,16 +1,17 @@
 //! 真实 Win32 剪贴板链路自检。
 //!
-//! 覆盖阶段 1 的关键闭环：写剪贴板 → 收到系统通知 → 原文读取 → 去重写入 →
-//! 写回不产生新记录 → 关库重开仍可查询。
+//! 覆盖关键闭环：写剪贴板（文本 / 文件列表 / 图片）→ 收到系统通知 → 读取并识别类型 →
+//! 去重写入 → 写回不产生新记录 → 关库重开仍可查询。
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::domain::HistoryItem;
+use crate::domain::{ClipboardCapture, HistoryItem, ItemKind};
 use crate::event::AppEvent;
 use crate::infrastructure::database::{self, Command, Reply};
+use crate::infrastructure::image::encode_png;
 use crate::infrastructure::windows::clipboard;
 use crate::session::Session;
 
@@ -55,18 +56,18 @@ fn run_with(path: &PathBuf) -> Result<(), String> {
     wait_for_listener(&event_rx)?;
     step("监听窗口已注册，AddClipboardFormatListener 成功")?;
 
-    // 1. 模拟外部应用复制：走真实 Win32 剪贴板写入 + 系统通知。
+    // 1. 模拟外部应用复制文本：走真实 Win32 剪贴板写入 + 系统通知。
     let sample = "第一行\r\n  第二行\temoji 🙂 末尾空格  ";
     clipboard::write_text(sample)?;
-    let (text, seq) = next_clipboard(&event_rx)?;
-    eq_str(&text, sample, "读取到的文本与写入不一致")?;
+    let (content, seq) = next_clipboard(&event_rx)?;
+    eq_str(text_of(&content)?, sample, "读取到的文本与写入不一致")?;
     step("WM_CLIPBOARDUPDATE → 读取 CF_UNICODETEXT，原文（含 CRLF、Tab、Emoji、首尾空格）一致")?;
     check(
-        !session.is_internal_write(seq, &text),
+        !session.is_internal_write(seq, &content),
         "首次复制不应被当成内部写回",
     )?;
 
-    let (first, is_new) = upserted(&mut session, &text)?;
+    let (first, is_new) = upserted(&mut session, &content)?;
     check(is_new, "首次复制应新建记录")?;
     eq_str(&first.content, sample, "数据库内容与原文不一致")?;
     step(&format!(
@@ -75,9 +76,9 @@ fn run_with(path: &PathBuf) -> Result<(), String> {
     ))?;
 
     // 2. 从历史写回：应被抑制，不新增记录、不增加次数。
-    session.write_back(&first.content)?;
+    session.write_back(&first)?;
     let (echo, echo_seq) = next_clipboard(&event_rx)?;
-    eq_str(&echo, sample, "写回后系统通知里的文本不一致")?;
+    eq_str(text_of(&echo)?, sample, "写回后系统通知里的文本不一致")?;
     check(
         session.is_internal_write(echo_seq, &echo),
         "内部写回未被识别，可能产生重复记录",
@@ -103,7 +104,78 @@ fn run_with(path: &PathBuf) -> Result<(), String> {
     eq_i64(second.created_at, first.created_at, "首次记录时间不应变化")?;
     step("重复复制去重：copy_count = 2，created_at 不变")?;
 
-    // 4. 关库重开：验证持久化。
+    // 4. 文件列表：CF_HDROP → 文件记录，写回仍是文件列表。
+    let paths = vec![
+        std::env::temp_dir().join("clipselftest-报告.docx").display().to_string(),
+        std::env::temp_dir().join("clipselftest-文件夹").display().to_string(),
+    ];
+    clipboard::write_files(&paths)?;
+    let (content, seq) = next_clipboard(&event_rx)?;
+    check(
+        matches!(&content, ClipboardCapture::Files(found) if found == &paths),
+        "文件列表读取结果不一致",
+    )?;
+    check(
+        !session.is_internal_write(seq, &content),
+        "外部文件复制被误判为内部写回",
+    )?;
+    let (files, is_new) = upserted(&mut session, &content)?;
+    check(is_new, "文件复制应新建记录")?;
+    check(files.kind == ItemKind::Files, "记录类型应为文件")?;
+    eq_str(
+        &files.content,
+        &paths.join("\r\n"),
+        "文件记录路径内容不一致",
+    )?;
+    session.write_back(&files)?;
+    let (echo, echo_seq) = next_clipboard(&event_rx)?;
+    check(
+        session.is_internal_write(echo_seq, &echo),
+        "文件写回未被识别，可能产生重复记录",
+    )?;
+    step("复制文件/文件夹 → CF_HDROP → 文件记录，写回后通知被抑制")?;
+
+    // 5. 图片：CF_DIB / PNG → 图片记录，保留原图与缩略图。
+    let rgba = [200u8, 30, 30, 255].repeat(4);
+    let png = encode_png(&rgba, 2, 2)?;
+    clipboard::write_image(&png)?;
+    let (content, seq) = next_clipboard(&event_rx)?;
+    let read_png = match &content {
+        ClipboardCapture::Image(bytes) => bytes,
+        _ => return Err("图片复制未被识别为图片".into()),
+    };
+    check(read_png == &png, "读取到的图片与写入的 PNG 不一致")?;
+    check(
+        !session.is_internal_write(seq, &content),
+        "外部图片复制被误判为内部写回",
+    )?;
+    let (image, is_new) = upserted(&mut session, &content)?;
+    check(is_new, "图片复制应新建记录")?;
+    check(image.kind == ItemKind::Image, "记录类型应为图片")?;
+    check(
+        (image.image_width, image.image_height) == (2, 2),
+        "图片尺寸记录不正确",
+    )?;
+    check(
+        image.thumbnail.is_some(),
+        "图片记录应保存缩略图",
+    )?;
+
+    // 写回需要原图，因此重新读取完整记录。
+    let full_image = get_item(&session, image.id)?;
+    check(
+        full_image.image.as_deref() == Some(png.as_slice()),
+        "完整记录应带原图 PNG",
+    )?;
+    session.write_back(&full_image)?;
+    let (echo, echo_seq) = next_clipboard(&event_rx)?;
+    check(
+        session.is_internal_write(echo_seq, &echo),
+        "图片写回未被识别，可能产生重复记录",
+    )?;
+    step("复制图片 → 原图 + 缩略图入库，写回后通知被抑制")?;
+
+    // 6. 关库重开：验证持久化。
     session.shutdown();
     storage.join().map_err(|_| "存储线程异常退出".to_string())?;
 
@@ -117,6 +189,13 @@ fn run_with(path: &PathBuf) -> Result<(), String> {
 
     println!("== 自检全部通过 ==");
     Ok(())
+}
+
+fn text_of(content: &ClipboardCapture) -> Result<&str, String> {
+    match content {
+        ClipboardCapture::Text(text) => Ok(text),
+        other => Err(format!("期望文本内容，实际是{}", other.label())),
+    }
 }
 
 fn wait_for_listener(rx: &Receiver<AppEvent>) -> Result<(), String> {
@@ -134,14 +213,20 @@ fn wait_for_listener(rx: &Receiver<AppEvent>) -> Result<(), String> {
     }
 }
 
-fn next_clipboard(rx: &Receiver<AppEvent>) -> Result<(String, u32), String> {
+fn next_clipboard(rx: &Receiver<AppEvent>) -> Result<(ClipboardCapture, u32), String> {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let left = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(|| "等待剪贴板通知超时".to_string())?;
         match rx.recv_timeout(left) {
-            Ok(AppEvent::Clipboard { text, seq }) => return Ok((text, seq)),
+            Ok(AppEvent::Clipboard { content, seq }) => {
+                // 系统在剪贴板被清空时也会发通知；跳过空内容，不消耗写回抑制。
+                if content.is_empty() {
+                    continue;
+                }
+                return Ok((content, seq));
+            }
             Ok(AppEvent::ClipboardReadFailed(reason)) => {
                 return Err(format!("读取剪贴板失败：{reason}"));
             }
@@ -151,8 +236,8 @@ fn next_clipboard(rx: &Receiver<AppEvent>) -> Result<(String, u32), String> {
     }
 }
 
-fn upserted(session: &mut Session, text: &str) -> Result<(HistoryItem, bool), String> {
-    match session.upsert(text)? {
+fn upserted(session: &mut Session, content: &ClipboardCapture) -> Result<(HistoryItem, bool), String> {
+    match session.upsert(content)? {
         Reply::Upserted { item, is_new, .. } => Ok((item, is_new)),
         Reply::Error(err) => Err(err),
         _ => Err("意外的存储回复".into()),

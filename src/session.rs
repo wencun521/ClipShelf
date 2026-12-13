@@ -7,9 +7,12 @@ use std::sync::mpsc::{self, Sender};
 
 use chrono::Datelike;
 
-use crate::domain::HistoryItem;
-use crate::domain::service::content_hash;
-use crate::infrastructure::database::{Command, Reply};
+use crate::domain::service::{
+    FILES_DOMAIN, IMAGE_DOMAIN, bytes_hash, content_hash, files_content,
+};
+use crate::domain::{ClipboardCapture, HistoryItem, ItemKind};
+use crate::infrastructure::database::{Command, ImagePayload, NewItem, Reply};
+use crate::infrastructure::image;
 
 /// 应用自己写回剪贴板后，记录预期的序列号和内容哈希，用于抑制内部通知。
 #[derive(Debug)]
@@ -39,11 +42,47 @@ impl Session {
         reply_rx.recv().map_err(|_| "存储线程无响应".to_string())
     }
 
-    pub fn upsert(&self, text: &str) -> Result<Reply, String> {
-        self.call(|reply| Command::Upsert {
-            text: text.to_string(),
-            reply,
-        })
+    /// 把一次剪贴板内容写入历史。图片先转成原图 + 缩略图两份 PNG；
+    /// 复制文件时如果里面有图片，也会读取一张作为列表预览。
+    pub fn upsert(&self, capture: &ClipboardCapture) -> Result<Reply, String> {
+        let item = match capture {
+            ClipboardCapture::Text(text) => NewItem::Text(text.clone()),
+            ClipboardCapture::Files(paths) => {
+                let preview = paths
+                    .iter()
+                    .map(Path::new)
+                    .find(|path| image::looks_like_image(path))
+                    .and_then(|path| image::prepare_file(path).ok())
+                    .map(|prepared| ImagePayload {
+                        png: prepared.png,
+                        thumbnail: prepared.thumbnail,
+                        width: prepared.width,
+                        height: prepared.height,
+                    });
+                NewItem::Files {
+                    paths: paths.clone(),
+                    preview,
+                }
+            }
+            ClipboardCapture::Image(png) => {
+                let prepared = image::prepare(png.clone())?;
+                NewItem::Image(ImagePayload {
+                    png: prepared.png,
+                    thumbnail: prepared.thumbnail,
+                    width: prepared.width,
+                    height: prepared.height,
+                })
+            }
+        };
+        self.call(|reply| Command::Upsert { item, reply })
+    }
+
+    pub fn get(&self, id: i64) -> Result<Option<HistoryItem>, String> {
+        match self.call(|reply| Command::Get { id, reply })? {
+            Reply::Item(item) => Ok(item),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
     }
 
     pub fn list(
@@ -164,22 +203,42 @@ impl Session {
         }
     }
 
-    /// 写回剪贴板并登记抑制信息：序列号 + 内容哈希，双重兜底。
-    pub fn write_back(&mut self, text: &str) -> Result<u32, String> {
-        let seq = crate::infrastructure::windows::clipboard::write_text(text)?;
+    /// 按记录类型写回剪贴板，并登记抑制信息：序列号 + 内容哈希，双重兜底。
+    pub fn write_back(&mut self, item: &HistoryItem) -> Result<u32, String> {
+        let (sequence, signature) = match item.kind {
+            ItemKind::Text => (
+                crate::infrastructure::windows::clipboard::write_text(&item.content)?,
+                content_hash(&item.content),
+            ),
+            ItemKind::Files => {
+                let paths: Vec<String> = item.file_paths().iter().map(|p| p.to_string()).collect();
+                let content = files_content(&paths);
+                (
+                    crate::infrastructure::windows::clipboard::write_files(&paths)?,
+                    bytes_hash(FILES_DOMAIN, content.as_bytes()),
+                )
+            }
+            ItemKind::Image => {
+                let png = item.image.as_deref().ok_or("图片数据缺失，请重新复制")?;
+                (
+                    crate::infrastructure::windows::clipboard::write_image(png)?,
+                    bytes_hash(IMAGE_DOMAIN, png),
+                )
+            }
+        };
         self.suppression = Some(Suppression {
-            hash: content_hash(text),
-            seq,
+            hash: signature,
+            seq: sequence,
         });
-        Ok(seq)
+        Ok(sequence)
     }
 
     /// 判定这次系统通知是否由本应用写回触发；匹配后清空预期，避免误吞后续外部复制。
-    pub fn is_internal_write(&mut self, seq: u32, text: &str) -> bool {
+    pub fn is_internal_write(&mut self, seq: u32, capture: &ClipboardCapture) -> bool {
         let Some(expected) = self.suppression.take() else {
             return false;
         };
-        expected.seq == seq || expected.hash == content_hash(text)
+        expected.seq == seq || expected.hash == capture.signature()
     }
 
     pub fn shutdown(&self) {
@@ -224,7 +283,7 @@ impl Session {
             "copy" | "cp" => match parse_id(rest.first().copied()) {
                 Some(id) => match self.call(|reply| Command::Get { id, reply })? {
                     Reply::Item(Some(item)) => {
-                        self.write_back(&item.content)?;
+                        self.write_back(&item)?;
                         println!("#{} 已写回剪贴板，内容不变，不新增记录。", item.id);
                     }
                     Reply::Item(None) => println!("✗ 没有 #{id}"),

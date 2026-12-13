@@ -49,7 +49,7 @@ impl Target {
         active == Some(self) && expected != 0 && expected == current
     }
 
-    pub fn begin(self, sequence: u32, text: &str, waker: Waker) -> Result<PendingPaste, &'static str> {
+    pub fn begin(self, sequence: u32, text: Option<String>, waker: Waker) -> Result<PendingPaste, &'static str> {
         unsafe {
             let mut process = 0;
             let thread = GetWindowThreadProcessId(self.window, Some(&mut process));
@@ -68,7 +68,7 @@ impl Target {
         let pending = PendingPaste {
             target: self,
             sequence,
-            text: text.to_owned(),
+            text,
             started: Instant::now(),
             hidden_at: None,
             wake_at: None,
@@ -82,7 +82,8 @@ impl Target {
 pub struct PendingPaste {
     target: Target,
     sequence: u32,
-    text: String,
+    /// 写回的是文本/文件路径时用于复核；图片只有序列号可依赖。
+    text: Option<String>,
     started: Instant,
     hidden_at: Option<Instant>,
     wake_at: Option<Instant>,
@@ -120,9 +121,12 @@ impl PendingPaste {
                 return Err("粘贴已超时");
             }
             let current = GetClipboardSequenceNumber();
-            // 某些程序会给剪贴板追加格式。序列号改变时用原文复核。
-            if current != self.sequence && super::clipboard::read_text().as_deref() != Ok(self.text.as_str()) {
-                return Err("剪贴板已变化");
+            // 某些程序会给剪贴板追加格式。序列号改变时用原文复核；图片只认序列号。
+            if current != self.sequence {
+                let unchanged = self.text.as_deref() == super::clipboard::read_text().ok().as_deref();
+                if !unchanged {
+                    return Err("剪贴板已变化");
+                }
             }
             let keys = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V];
             if keys.iter().any(|key| GetAsyncKeyState(key.0.into()) < 0) {

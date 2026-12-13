@@ -3,6 +3,7 @@
 use cpui::{Color, IconName, Key, Ui};
 
 use crate::app::{Action, Filter, HistoryApp};
+use crate::domain::ItemKind;
 
 const ROW_HEIGHT: f32 = 66.0;
 
@@ -120,7 +121,7 @@ impl HistoryApp {
             } else if self.filter == Filter::Pinned {
                 ("还没有置顶记录", "在列表里点置顶，重要内容会固定在最上面。")
             } else {
-                ("还没有记录", "复制任意文本，它会自动出现在这里。")
+                ("还没有记录", "复制文本、图片或文件，它会自动出现在这里。")
             };
             ui.column()
                 .fill()
@@ -182,12 +183,21 @@ impl HistoryApp {
                                 .rounded(2)
                                 .bg(stripe)
                                 .children(|_| {});
-                            let (icon, tint) = row.icon;
-                            // 让接近背景色的色值图标仍有可辨识的轮廓。
-                            let ink = tint.map_or(theme.foreground, |color| {
-                                color.mix(theme.foreground, 0.32)
-                            });
-                            ui.icon(icon).size(20).text_color(ink);
+                            // 图片记录直接显示缩略图，其余记录显示类型图标。
+                            if let Some(bitmap) = &row.thumbnail {
+                                let (bitmap_w, bitmap_h) = bitmap.size();
+                                let height = 40.0;
+                                let width = (bitmap_w as f32 / bitmap_h.max(1) as f32 * height)
+                                    .clamp(24.0, 64.0);
+                                ui.image(bitmap).size(width, height).alt("图片缩略图");
+                            } else {
+                                let (icon, tint) = row.icon;
+                                // 让接近背景色的色值图标仍有可辨识的轮廓。
+                                let ink = tint.map_or(theme.foreground, |color| {
+                                    color.mix(theme.foreground, 0.32)
+                                });
+                                ui.icon(icon).size(20).text_color(ink);
+                            }
                             ui.column()
                                 .w_fill()
                                 .min_w(0)
@@ -310,26 +320,87 @@ impl HistoryApp {
             let detail_time = self.detail_time.as_str();
             let chars = self.detail_chars;
             let lines = self.detail_lines;
+            let kind = item.kind;
+            let file_count = item.file_count();
+            let bitmap = self.detail_bitmap.as_ref();
             let _ = ui.sheet("detail").title("详情").size(408).children(|ui| {
                 ui.column().h_fill().w_fill().gap(10).children(|ui| {
                     ui.row().gap(6).children(|ui| {
+                        match kind {
+                            ItemKind::Image => ui.badge(format_args!(
+                                "图片 · {} × {}",
+                                item.image_width, item.image_height
+                            )),
+                            ItemKind::Files => ui.badge(format_args!("{file_count} 个项目")),
+                            ItemKind::Text => {
+                                ui.badge(format_args!("{chars} 字符 · {lines} 行"))
+                            }
+                        };
                         ui.badge(format_args!("{} 次复制", item.copy_count));
                         ui.badge(detail_time);
-                        ui.badge(format_args!("{chars} 字符 · {lines} 行"));
                     });
-                    ui.scroll()
-                        .fill()
-                        .w_fill()
-                        .bordered()
-                        .rounded_md()
-                        .bg_muted()
-                        .p(12)
-                        .children(|ui| {
-                            ui.text(&item.content)
-                                .text_size(13.0)
-                                .line_height(20.0)
-                                .selectable();
-                        });
+                    if kind == ItemKind::Image {
+                        ui.scroll()
+                            .fill()
+                            .w_fill()
+                            .bordered()
+                            .rounded_md()
+                            .bg_muted()
+                            .p(12)
+                            .children(|ui| {
+                                match bitmap {
+                                    Some(bitmap) => {
+                                        let (image_w, image_h) = bitmap.size();
+                                        let mut width = ui.available_width().max(80.0);
+                                        let mut height = width * image_h as f32
+                                            / image_w.max(1) as f32;
+                                        // 过高的长图缩到一屏内，仍然可以滚动查看。
+                                        if height > 460.0 {
+                                            width *= 460.0 / height;
+                                            height = 460.0;
+                                        }
+                                        ui.image(bitmap)
+                                            .size(width, height)
+                                            .alt("图片预览");
+                                    }
+                                    None => {
+                                        ui.text("图片数据不可用，请重新复制。").muted();
+                                    }
+                                }
+                            });
+                    } else {
+                        ui.scroll()
+                            .fill()
+                            .w_fill()
+                            .bordered()
+                            .rounded_md()
+                            .bg_muted()
+                            .p(12)
+                            .children(|ui| {
+                                ui.column().w_fill().gap(8).children(|ui| {
+                                    // 复制的文件里带图片时，先显示图片再列出路径。
+                                    if kind == ItemKind::Files
+                                        && let Some(bitmap) = bitmap
+                                    {
+                                        let (image_w, image_h) = bitmap.size();
+                                        let mut width = ui.available_width().max(80.0);
+                                        let mut height =
+                                            width * image_h as f32 / image_w.max(1) as f32;
+                                        if height > 240.0 {
+                                            width *= 240.0 / height;
+                                            height = 240.0;
+                                        }
+                                        ui.image(bitmap)
+                                            .size(width, height)
+                                            .alt("图片预览");
+                                    }
+                                    ui.text(&item.content)
+                                        .text_size(13.0)
+                                        .line_height(20.0)
+                                        .selectable();
+                                });
+                            });
+                    }
                     ui.row().w_fill().gap(8).children(|ui| {
                         if ui.button("复制").icon(IconName::Copy).primary().clicked() {
                             sheet_action = Some(Action::Copy(item.id));
@@ -347,11 +418,11 @@ impl HistoryApp {
         }
         if let Some(sheet_action) = sheet_action {
             ui.close_dialog("detail");
-            self.detail_open = false;
+            self.dismiss_detail();
             self.perform(sheet_action, ui);
         }
         if ui.dialog_dismissed("detail") {
-            self.detail_open = false;
+            self.dismiss_detail();
         }
 
         // 首次启动的隐私提示：确认或关闭后写入标记，之后不再出现。

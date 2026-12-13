@@ -3,13 +3,13 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
-use cpui::{App, AppControl, Appearance, Options, Shortcut, Ui, Waker, Window};
+use cpui::{App, AppControl, Appearance, Bitmap, IconName, Options, Shortcut, Ui, Waker, Window};
 use cpui_desktop::{
     Error as ShortcutError, Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray,
     TrayEvent,
 };
 
-use crate::domain::HistoryItem;
+use crate::domain::{HistoryItem, ItemKind};
 use crate::event::AppEvent;
 use crate::infrastructure::database::{self, Reply};
 use crate::infrastructure::windows::autostart;
@@ -66,21 +66,39 @@ pub(crate) struct RowView {
     pub(crate) icon: (cpui::IconName, Option<cpui::Color>),
     pub(crate) meta: String,
     pub(crate) pinned: bool,
+    /// 图片记录的缩略图，构建行时解码一次。
+    pub(crate) thumbnail: Option<Bitmap>,
 }
 
 impl RowView {
     fn from_item(item: &HistoryItem) -> Self {
         let preview = item.preview(240);
-        Self {
-            id: item.id,
-            icon: crate::ui::content_icon::classify(&preview),
-            preview,
-            meta: format!(
-                "{} · {} 次复制",
-                fmt_relative_time(item.last_copied_at),
+        let (icon, tint) = match item.kind {
+            ItemKind::Image => (IconName::Image, None),
+            ItemKind::Files if item.file_count() > 1 => (IconName::Files, None),
+            ItemKind::Files => (IconName::Folder, None),
+            ItemKind::Text => crate::ui::content_icon::classify(&preview),
+        };
+        let time = fmt_relative_time(item.last_copied_at);
+        let meta = match item.kind {
+            ItemKind::Files => format!(
+                "{} 个项目 · {} · {} 次复制",
+                item.file_count(),
+                time,
                 item.copy_count
             ),
+            _ => format!("{} · {} 次复制", time, item.copy_count),
+        };
+        Self {
+            id: item.id,
+            icon: (icon, tint),
+            preview,
+            meta,
             pinned: item.is_pinned,
+            thumbnail: item
+                .thumbnail
+                .as_deref()
+                .and_then(|png| Bitmap::from_png(png).ok()),
         }
     }
 }
@@ -136,6 +154,8 @@ pub struct HistoryApp {
     pub(crate) status: String,
     pub(crate) paused: bool,
     pub(crate) detail_item: Option<HistoryItem>,
+    /// 图片记录详情里的大图，打开详情时解码一次。
+    pub(crate) detail_bitmap: Option<Bitmap>,
     pub(crate) detail_time: String,
     pub(crate) detail_chars: usize,
     pub(crate) detail_lines: usize,
@@ -210,6 +230,7 @@ impl HistoryApp {
             status,
             paused: false,
             detail_item: None,
+            detail_bitmap: None,
             detail_time: String::new(),
             detail_chars: 0,
             detail_lines: 0,
@@ -274,14 +295,24 @@ impl HistoryApp {
     }
 
     /// 打开详情；记录已被删除时不打开。元信息在打开时算一次，避免每帧扫描全文。
+    /// 图片记录同时取回原图并解码成位图。
     pub(crate) fn open_detail(&mut self, id: i64) -> bool {
-        let Some(item) = self.items.iter().find(|item| item.id == id) else {
-            return false;
+        let item = match self.session.get(id) {
+            Ok(Some(item)) => item,
+            Ok(None) => return false,
+            Err(err) => {
+                self.status = format!("读取失败：{err}");
+                return false;
+            }
         };
         self.detail_time = fmt_relative_time(item.last_copied_at);
         self.detail_chars = item.content.chars().count();
         self.detail_lines = item.content.lines().count().max(1);
-        self.detail_item = Some(item.clone());
+        self.detail_bitmap = item
+            .image
+            .as_deref()
+            .and_then(|png| Bitmap::from_png(png).ok());
+        self.detail_item = Some(item);
         self.detail_open = true;
         true
     }
@@ -289,11 +320,11 @@ impl HistoryApp {
     pub(crate) fn perform(&mut self, action: Action, ui: &mut Ui<'_>) {
         match action {
             Action::Copy(id) | Action::Paste(id) => {
-                let Some(item) = self.items.iter().find(|item| item.id == id) else {
+                let Some(item) = self.items.iter().find(|item| item.id == id).cloned() else {
                     self.status = "记录已失效".into();
                     return;
                 };
-                let sequence = match self.session.write_back(&item.content) {
+                let sequence = match self.session.write_back(&item) {
                     Ok(sequence) => sequence,
                     Err(err) => {
                         self.status = format!("写回失败：{err}");
@@ -301,8 +332,15 @@ impl HistoryApp {
                     }
                 };
                 if matches!(action, Action::Paste(_)) {
-                    let pending = self.paste_target.ok_or("未找到原输入窗口")
-                        .and_then(|target| target.begin(sequence, &item.content, ui.waker()));
+                    // 图片没有可复核的文本；文本和文件路径用正文复核。
+                    let expected = match item.kind {
+                        ItemKind::Image => None,
+                        _ => Some(item.content.clone()),
+                    };
+                    let pending = self
+                        .paste_target
+                        .ok_or("未找到原输入窗口")
+                        .and_then(|target| target.begin(sequence, expected, ui.waker()));
                     match pending {
                         Ok(request) => self.pending_paste = Some(request),
                         Err(reason) => {
@@ -313,7 +351,7 @@ impl HistoryApp {
                 } else {
                     self.status = "已复制到剪贴板".into();
                 }
-                self.detail_open = false;
+                self.dismiss_detail();
                 ui.hide_window();
             }
             Action::Pin(id, pinned) => {
@@ -386,8 +424,7 @@ impl HistoryApp {
     fn open_tray_menu(&mut self, app: &mut AppControl<'_>, cursor_x: i32, cursor_y: i32) {
         let (x, y) = tray_menu_position(cursor_x, cursor_y);
         self.tray_menu_focused = false;
-        self.detail_open = false;
-        self.detail_item = None;
+        self.dismiss_detail();
         let options = Options::new("ClipShelf")
             .decorations(false)
             .resizable(false)
@@ -402,13 +439,19 @@ impl HistoryApp {
 
     fn toggle_window(&mut self, app: &mut AppControl<'_>) {
         if app.is_window_visible(Window::MAIN) {
-            self.detail_open = false;
-            self.detail_item = None;
+            self.dismiss_detail();
             self.cancel_capture();
             app.hide_window(Window::MAIN);
         } else {
             self.show_window(app);
         }
+    }
+
+    /// 关闭详情抽屉并释放大图。
+    pub(crate) fn dismiss_detail(&mut self) {
+        self.detail_open = false;
+        self.detail_item = None;
+        self.detail_bitmap = None;
     }
 
     pub(crate) fn hide_to_tray(&mut self) {
@@ -419,8 +462,7 @@ impl HistoryApp {
     }
 
     pub(crate) fn request_settings(&mut self) {
-        self.detail_open = false;
-        self.detail_item = None;
+        self.dismiss_detail();
         self.settings_open = true;
         self.shortcut_status.clear();
         self.capacity_status.clear();
@@ -686,21 +728,23 @@ impl App for HistoryApp {
 
         while let Ok(event) = self.events.try_recv() {
             match event {
-                AppEvent::Clipboard { text, seq } => {
-                    if self.session.is_internal_write(seq, &text) {
+                AppEvent::Clipboard { content, seq } => {
+                    // 空通知（剪贴板被短暂清空、或只有富文本）先忽略，
+                    // 且不能消耗写回抑制，否则紧随其后的真实回显会被重复记录。
+                    if self.paused || content.is_empty() {
                         continue;
                     }
-                    if self.paused || text.is_empty() {
+                    if self.session.is_internal_write(seq, &content) {
                         continue;
                     }
-                    match self.session.upsert(&text) {
+                    match self.session.upsert(&content) {
                         Ok(Reply::Upserted {
                             item,
                             is_new,
                             evicted,
                         }) => {
                             self.status = if is_new {
-                                format!("新记录 #{}", item.id)
+                                format!("新记录 #{}（{}）", item.id, content.label())
                             } else {
                                 format!("#{} 更新为 {}×", item.id, item.copy_count)
                             };
@@ -710,6 +754,7 @@ impl App for HistoryApp {
                             self.dirty = true;
                         }
                         Ok(Reply::Error(err)) => self.status = format!("写入失败：{err}"),
+                        Err(err) => self.status = format!("写入失败：{err}"),
                         _ => {}
                     }
                 }
@@ -744,8 +789,7 @@ impl App for HistoryApp {
 
         if self.hide_requested {
             self.hide_requested = false;
-            self.detail_open = false;
-            self.detail_item = None;
+            self.dismiss_detail();
             self.cancel_capture();
             app.hide_window(Window::MAIN);
         }

@@ -8,15 +8,36 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::domain::HistoryItem;
-use crate::domain::service::{content_hash, is_recordable};
+use crate::domain::service::{FILES_DOMAIN, IMAGE_DOMAIN, bytes_hash, content_hash, files_content, is_recordable};
+use crate::domain::{HistoryItem, ItemKind};
 use crate::infrastructure::config;
 
 pub const DEFAULT_CAPACITY: i64 = 1_000;
 
+/// 图片记录或文件预览需要的图片数据。
+pub struct ImagePayload {
+    /// 原图 PNG 字节。
+    pub png: Vec<u8>,
+    /// 列表用的缩略图 PNG 字节。
+    pub thumbnail: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 一次入库请求的完整内容。
+pub enum NewItem {
+    Text(String),
+    Files {
+        paths: Vec<String>,
+        /// 文件里有图片时顺带保存的预览，用于列表缩略图与详情。
+        preview: Option<ImagePayload>,
+    },
+    Image(ImagePayload),
+}
+
 pub enum Command {
     Upsert {
-        text: String,
+        item: NewItem,
         reply: Sender<Reply>,
     },
     List {
@@ -123,8 +144,8 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
     }
     while let Ok(command) = rx.recv() {
         match command {
-            Command::Upsert { text, reply } => {
-                respond(reply, upsert(conn.as_mut().expect("数据库连接"), &text));
+            Command::Upsert { item, reply } => {
+                respond(reply, upsert(conn.as_mut().expect("数据库连接"), item));
             }
             Command::List {
                 offset,
@@ -308,8 +329,13 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "BEGIN;
              CREATE TABLE IF NOT EXISTS history_items (
                  id              INTEGER PRIMARY KEY,
+                 kind            INTEGER NOT NULL DEFAULT 0,
                  content         TEXT NOT NULL,
                  content_hash    TEXT NOT NULL UNIQUE,
+                 image_png       BLOB,
+                 thumb_png       BLOB,
+                 image_width     INTEGER NOT NULL DEFAULT 0,
+                 image_height    INTEGER NOT NULL DEFAULT 0,
                  created_at      INTEGER NOT NULL,
                  last_copied_at  INTEGER NOT NULL,
                  copy_count      INTEGER NOT NULL DEFAULT 1 CHECK (copy_count >= 1),
@@ -322,7 +348,19 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                  value TEXT NOT NULL
              );
              INSERT OR IGNORE INTO settings(key, value) VALUES ('capacity', '1000');
-             PRAGMA user_version = 1;
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    } else if version < 2 {
+        // 旧库只存文本：补齐类型与图片列，旧记录按文本处理。
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE history_items ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE history_items ADD COLUMN image_png BLOB;
+             ALTER TABLE history_items ADD COLUMN thumb_png BLOB;
+             ALTER TABLE history_items ADD COLUMN image_width INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE history_items ADD COLUMN image_height INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 2;
              COMMIT;",
         )?;
     }
@@ -356,7 +394,12 @@ fn now() -> i64 {
 fn row_to_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
     Ok(HistoryItem {
         id: row.get("id")?,
+        kind: ItemKind::from_code(row.get("kind")?),
         content: row.get("content")?,
+        image_width: row.get::<_, i64>("image_width")?.max(0) as u32,
+        image_height: row.get::<_, i64>("image_height")?.max(0) as u32,
+        thumbnail: row.get("thumb_png")?,
+        image: None,
         created_at: row.get("created_at")?,
         last_copied_at: row.get("last_copied_at")?,
         copy_count: row.get("copy_count")?,
@@ -364,13 +407,42 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
     })
 }
 
-const COLUMNS: &str = "id, content, created_at, last_copied_at, copy_count, is_pinned";
+/// 详情行：在列表列的基础上多取原图 PNG。
+fn row_to_full_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
+    let mut item = row_to_item(row)?;
+    item.image = row.get("image_png")?;
+    Ok(item)
+}
 
-fn upsert(conn: &mut Connection, text: &str) -> Result<Reply, String> {
-    if !is_recordable(text) {
-        return Err("空文本不入库".into());
-    }
-    let hash = content_hash(text);
+/// 列表查询不带原图，避免把大块 BLOB 读进内存。
+const COLUMNS: &str =
+    "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned";
+const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, image_png";
+
+fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
+    let (kind, content, hash, image) = match item {
+        NewItem::Text(text) => {
+            if !is_recordable(&text) {
+                return Err("空文本不入库".into());
+            }
+            let hash = content_hash(&text);
+            (ItemKind::Text, text, hash, None)
+        }
+        NewItem::Files { paths, preview } => {
+            if paths.is_empty() {
+                return Err("空文件列表不入库".into());
+            }
+            let content = files_content(&paths);
+            let hash = bytes_hash(FILES_DOMAIN, content.as_bytes());
+            (ItemKind::Files, content, hash, preview)
+        }
+        NewItem::Image(payload) => {
+            let hash = bytes_hash(IMAGE_DOMAIN, &payload.png);
+            // 正文只用于检索（例如搜索「图片」），写回时使用原图。
+            let content = format!("图片 {} × {}", payload.width, payload.height);
+            (ItemKind::Image, content, hash, Some(payload))
+        }
+    };
     let timestamp = now();
     let tx = conn.transaction().map_err(to_msg)?;
 
@@ -395,11 +467,30 @@ fn upsert(conn: &mut Connection, text: &str) -> Result<Reply, String> {
             (id, false)
         }
         None => {
+            let (png, thumbnail, width, height) = match image {
+                Some(payload) => (
+                    Some(payload.png),
+                    Some(payload.thumbnail),
+                    i64::from(payload.width),
+                    i64::from(payload.height),
+                ),
+                None => (None, None, 0, 0),
+            };
             tx.execute(
                 "INSERT INTO history_items
-                    (content, content_hash, created_at, last_copied_at, copy_count, is_pinned)
-                 VALUES (?1, ?2, ?3, ?3, 1, 0)",
-                params![text, hash, timestamp],
+                    (kind, content, content_hash, image_png, thumb_png, image_width,
+                     image_height, created_at, last_copied_at, copy_count, is_pinned)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 1, 0)",
+                params![
+                    kind.code(),
+                    content,
+                    hash,
+                    png,
+                    thumbnail,
+                    width,
+                    height,
+                    timestamp
+                ],
             )
             .map_err(to_msg)?;
             (tx.last_insert_rowid(), true)
@@ -536,9 +627,9 @@ fn search(
 
 fn get(conn: &Connection, id: i64) -> Result<Option<HistoryItem>, String> {
     conn.query_row(
-        &format!("SELECT {COLUMNS} FROM history_items WHERE id = ?1"),
+        &format!("SELECT {FULL_COLUMNS} FROM history_items WHERE id = ?1"),
         params![id],
-        row_to_item,
+        row_to_full_item,
     )
     .optional()
     .map_err(to_msg)
@@ -603,9 +694,9 @@ fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> 
 /// 只读查询，供自检在重开数据库后验证持久化。
 pub fn load(conn: &Connection, id: i64) -> rusqlite::Result<Option<HistoryItem>> {
     conn.query_row(
-        &format!("SELECT {COLUMNS} FROM history_items WHERE id = ?1"),
+        &format!("SELECT {FULL_COLUMNS} FROM history_items WHERE id = ?1"),
         params![id],
-        row_to_item,
+        row_to_full_item,
     )
     .optional()
 }
@@ -620,11 +711,15 @@ mod tests {
         conn
     }
 
+    fn text(value: &str) -> NewItem {
+        NewItem::Text(value.to_string())
+    }
+
     #[test]
     fn dedup_updates_instead_of_inserting() {
         let mut conn = memory_db();
-        let first = upsert(&mut conn, "你好").unwrap();
-        let second = upsert(&mut conn, "你好").unwrap();
+        let first = upsert(&mut conn, text("你好")).unwrap();
+        let second = upsert(&mut conn, text("你好")).unwrap();
         match (first, second) {
             (
                 Reply::Upserted {
@@ -646,11 +741,152 @@ mod tests {
     #[test]
     fn raw_text_is_preserved_exactly() {
         let mut conn = memory_db();
-        let text = "  第一行\r\n第二行\temoji 🙂  ";
-        upsert(&mut conn, text).unwrap();
+        let sample = "  第一行\r\n第二行\temoji 🙂  ";
+        upsert(&mut conn, text(sample)).unwrap();
         let id = count(&conn).unwrap();
         let stored = get(&conn, id).unwrap().unwrap();
-        assert_eq!(stored.content, text);
+        assert_eq!(stored.content, sample);
+        assert_eq!(stored.kind, ItemKind::Text);
+    }
+
+    #[test]
+    fn file_records_store_paths_as_content() {
+        let mut conn = memory_db();
+        let paths = vec![r"C:\a.txt".to_string(), r"D:\备份".to_string()];
+        let Reply::Upserted { item, .. } = upsert(
+            &mut conn,
+            NewItem::Files {
+                paths: paths.clone(),
+                preview: None,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(item.kind, ItemKind::Files);
+        assert_eq!(item.content, "C:\\a.txt\r\nD:\\备份");
+        assert_eq!(item.file_count(), 2);
+        assert_eq!(item.preview(40), "a.txt、备份");
+        assert!(item.thumbnail.is_none());
+
+        // 同样的内容作为文本记录应单独保存，不覆盖文件记录。
+        upsert(&mut conn, text("C:\\a.txt\r\nD:\\备份")).unwrap();
+        assert_eq!(count(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn file_records_can_carry_an_image_preview() {
+        let mut conn = memory_db();
+        let png = crate::infrastructure::image::encode_png(&[1, 2, 3, 255].repeat(4), 2, 2).unwrap();
+        upsert(
+            &mut conn,
+            NewItem::Files {
+                paths: vec![r"C:\图片\照片.jpg".to_string()],
+                preview: Some(ImagePayload {
+                    png: png.clone(),
+                    thumbnail: png.clone(),
+                    width: 2,
+                    height: 2,
+                }),
+            },
+        )
+        .unwrap();
+
+        let Reply::Items { items, .. } = list(&conn, 0, 10, false).unwrap() else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(items[0].kind, ItemKind::Files);
+        assert_eq!(items[0].preview(40), "照片.jpg");
+        assert_eq!(items[0].thumbnail.as_deref(), Some(png.as_slice()));
+        assert!(items[0].image.is_none());
+
+        let full = get(&conn, items[0].id).unwrap().unwrap();
+        assert_eq!(full.image.as_deref(), Some(png.as_slice()));
+        assert_eq!((full.image_width, full.image_height), (2, 2));
+    }
+
+    #[test]
+    fn image_records_keep_thumbnail_and_load_full_png_on_demand() {
+        let mut conn = memory_db();
+        let png = crate::infrastructure::image::encode_png(&[255, 0, 0, 255], 1, 1).unwrap();
+        let Reply::Upserted { item, is_new, .. } = upsert(
+            &mut conn,
+            NewItem::Image(ImagePayload {
+                png: png.clone(),
+                thumbnail: png.clone(),
+                width: 1,
+                height: 1,
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("unexpected reply");
+        };
+        assert!(is_new);
+        assert_eq!(item.kind, ItemKind::Image);
+        assert_eq!(item.preview(40), "图片 1 × 1");
+
+        let Reply::Items { items, .. } = list(&conn, 0, 10, false).unwrap() else {
+            panic!("unexpected reply");
+        };
+        // 列表只带缩略图，不带原图。
+        assert_eq!(items[0].thumbnail.as_deref(), Some(png.as_slice()));
+        assert!(items[0].image.is_none());
+
+        let full = get(&conn, item.id).unwrap().unwrap();
+        assert_eq!(full.image.as_deref(), Some(png.as_slice()));
+        assert_eq!((full.image_width, full.image_height), (1, 1));
+
+        // 同一张图再次复制只累加次数。
+        let Reply::Upserted { is_new, .. } = upsert(
+            &mut conn,
+            NewItem::Image(ImagePayload {
+                png,
+                thumbnail: Vec::new(),
+                width: 1,
+                height: 1,
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("unexpected reply");
+        };
+        assert!(!is_new);
+        assert_eq!(count(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn version_one_database_is_upgraded() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history_items (
+                 id INTEGER PRIMARY KEY,
+                 content TEXT NOT NULL,
+                 content_hash TEXT NOT NULL UNIQUE,
+                 created_at INTEGER NOT NULL,
+                 last_copied_at INTEGER NOT NULL,
+                 copy_count INTEGER NOT NULL DEFAULT 1,
+                 is_pinned INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings(key, value) VALUES ('capacity', '1000');
+             INSERT INTO history_items(content, content_hash, created_at, last_copied_at, copy_count, is_pinned)
+                 VALUES ('旧记录', 'hash', 1, 1, 1, 0);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let item = get(&conn, 1).unwrap().unwrap();
+        assert_eq!(item.kind, ItemKind::Text);
+        assert_eq!(item.content, "旧记录");
+        assert!(item.thumbnail.is_none());
+        assert!(item.image.is_none());
     }
 
     #[test]
@@ -658,15 +894,15 @@ mod tests {
         let mut conn = memory_db();
         conn.execute("UPDATE settings SET value='2' WHERE key='capacity'", [])
             .unwrap();
-        for text in ["a", "b", "c", "d"] {
-            upsert(&mut conn, text).unwrap();
+        for value in ["a", "b", "c", "d"] {
+            upsert(&mut conn, text(value)).unwrap();
         }
         let Reply::Items { items: hits, .. } = search(&conn, "d", 0, 10, false).unwrap() else {
             panic!("unexpected reply");
         };
         let pinned_id = hits[0].id;
         set_pinned(&conn, pinned_id, true).unwrap();
-        upsert(&mut conn, "e").unwrap();
+        upsert(&mut conn, text("e")).unwrap();
 
         let Reply::Items { items, .. } = list(&conn, 0, 10, false).unwrap() else {
             panic!("unexpected reply");
@@ -680,8 +916,8 @@ mod tests {
     #[test]
     fn pages_and_pinned_filter_report_totals() {
         let mut conn = memory_db();
-        for text in ["a", "b", "c"] {
-            upsert(&mut conn, text).unwrap();
+        for value in ["a", "b", "c"] {
+            upsert(&mut conn, text(value)).unwrap();
         }
 
         let Reply::Items { items, total } = list(&conn, 1, 1, false).unwrap() else {
@@ -707,8 +943,8 @@ mod tests {
     #[test]
     fn search_escapes_wildcards() {
         let mut conn = memory_db();
-        upsert(&mut conn, "100% done").unwrap();
-        upsert(&mut conn, "100x done").unwrap();
+        upsert(&mut conn, text("100% done")).unwrap();
+        upsert(&mut conn, text("100x done")).unwrap();
         let Reply::Items { items: hits, .. } = search(&conn, "%", 0, 10, false).unwrap() else {
             panic!("unexpected reply");
         };
@@ -743,7 +979,7 @@ mod tests {
         let from = dir.join("old.db");
         let to = dir.join("nested/new.db");
         let mut conn = open(&from).unwrap();
-        upsert(&mut conn, "迁移内容").unwrap();
+        upsert(&mut conn, text("迁移内容")).unwrap();
 
         let mut saved = None;
         let conn = relocate(conn, &from, &to, |path| {
