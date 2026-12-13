@@ -113,7 +113,7 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
 
     let options = Options::new("剪贴板历史")
         .decorations(false)
-        .size(600, 640)
+        .size(460, 640)
         .min_size(460, 440)
         .centered()
         .app_id(APP_ID);
