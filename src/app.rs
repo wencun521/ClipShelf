@@ -315,6 +315,13 @@ impl HistoryApp {
             self.show_window(app);
         }
     }
+
+    pub(crate) fn hide_to_tray(&mut self) {
+        self.hide_requested = true;
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+    }
 }
 
 impl App for HistoryApp {
@@ -327,10 +334,7 @@ impl App for HistoryApp {
         if self.quitting {
             return true;
         }
-        self.hide_requested = true;
-        if let Some(waker) = &self.waker {
-            waker.wake();
-        }
+        self.hide_to_tray();
         false
     }
 

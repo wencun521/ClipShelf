@@ -1,6 +1,8 @@
 //! 剪贴板历史管理器。默认启动桌面应用；`--console` 为无界面调试模式，
 //! `--selftest` 对真实 Win32 剪贴板链路做一次自检。
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod domain;
 mod event;
@@ -35,7 +37,8 @@ fn main() {
         });
     }
 
-    let result = if args.iter().any(|arg| arg == "--console") {
+    let console = args.iter().any(|arg| arg == "--console");
+    let result = if console {
         enable_utf8_console();
         run_console()
     } else {
@@ -44,6 +47,14 @@ fn main() {
 
     if let Err(err) = result {
         eprintln!("错误：{err}");
+        if !console {
+            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+            use windows::core::{HSTRING, w};
+            let message = HSTRING::from(err.to_string());
+            unsafe {
+                let _ = MessageBoxW(None, &message, w!("剪贴板历史启动失败"), MB_ICONERROR);
+            }
+        }
         std::process::exit(1);
     }
 }
@@ -87,6 +98,7 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
     });
 
     let options = Options::new("剪贴板历史")
+        .decorations(false)
         .size(600, 640)
         .min_size(460, 440)
         .centered()
@@ -157,11 +169,13 @@ fn spawn_stdin_reader(sender: event::EventSender) {
         loop {
             line.clear();
             match stdin.lock().read_line(&mut line) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => {
+                    let _ = sender.send(AppEvent::Input("quit".into()));
+                    break;
+                }
                 Ok(_) => {
                     let _ = sender.send(AppEvent::Input(line.trim_end().to_string()));
                 }
-                Err(_) => break,
             }
         }
     });
@@ -169,6 +183,12 @@ fn spawn_stdin_reader(sender: event::EventSender) {
 
 #[cfg(windows)]
 fn enable_utf8_console() {
+    #[cfg(not(debug_assertions))]
+    unsafe {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // GUI 子系统不会自动继承终端。只在命令行模式尝试连接父控制台。
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
     use windows::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
     unsafe {
         let _ = SetConsoleOutputCP(65001);

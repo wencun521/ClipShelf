@@ -23,6 +23,8 @@ cargo test                # 领域规则、SQLite、粘贴目标校验与按键�
 
 > CPUI 在 CPU 上渲染，界面动画的流畅度请以 release 构建为准；debug 构建会明显更慢。
 
+日常使用可直接打开 `target\release\clipboard-history.exe`。Release 使用 Windows GUI 子系统，启动时不会新建终端。Debug 保留控制台。标题栏和品牌栏已合并，双击空白区可最大化或还原，右上角关闭按钮收进托盘。实测范围见[窗口验证记录](docs/mvp-plan.md#window-check)。
+
 数据库默认位于 `%LOCALAPPDATA%\clipboard-history\history.db`，可用环境变量 `CLIPBOARD_HISTORY_DB` 覆盖（自检和测试依赖这一点）。
 
 界面操作：搜索框自动获得焦点，`↑`/`↓` 选择，`Enter` 复制并隐藏窗口，`Ctrl+Enter` 或行内详情按钮打开全文，`Esc` 隐藏；点遮罩或在详情内按 `Esc` 关闭详情。关闭窗口收进托盘；托盘菜单可打开历史、暂停/恢复记录、退出。
@@ -66,7 +68,7 @@ cargo test                # 领域规则、SQLite、粘贴目标校验与按键�
 
 按 [MVP 计划](docs/mvp-plan.md) 继续推进阶段 3：
 
-1. 验证 Release 启动不弹终端及 Windows 自定义标题栏。
+1. 补测标题栏拖动、边角缩放、阴影及跨版本表现。
 2. 统一视觉规则，调整历史面板并回归交互。
 3. 完成设置持久化、快捷键、容量、开机启动、首次隐私提示和主题偏好。
 

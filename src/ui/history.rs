@@ -319,12 +319,15 @@ impl HistoryApp {
 
     fn header(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let wide = ui.window_size().0 >= 560.0;
         ui.row()
             .w_fill()
-            .px(14)
-            .pt(12)
+            .drag_window()
+            .pl(14)
+            .pr(8)
+            .pt(8)
             .pb(8)
-            .gap(10)
+            .gap(6)
             .items_center()
             .children(|ui| {
                 ui.row()
@@ -349,9 +352,11 @@ impl HistoryApp {
                 }
 
                 ui.spacer();
-                ui.text(format_args!("{} 呼出", self.shortcut))
-                    .muted()
-                    .text_sm();
+                if wide {
+                    ui.text(format_args!("{} 呼出", self.shortcut))
+                        .muted()
+                        .text_sm();
+                }
 
                 if ui
                     .button(if self.paused { "恢复记录" } else { "暂停记录" })
@@ -381,6 +386,46 @@ impl HistoryApp {
                     .clicked()
                 {
                     ui.open_dialog("clear");
+                }
+                if ui
+                    .button("最小化")
+                    .icon(IconName::Minus)
+                    .icon_only()
+                    .ghost()
+                    .aria_label("最小化")
+                    .tooltip("最小化")
+                    .clicked()
+                {
+                    ui.minimize_window();
+                }
+                let maximized = ui.window_maximized();
+                let (label, icon) = if maximized {
+                    ("还原", IconName::WindowRestore)
+                } else {
+                    ("最大化", IconName::WindowMaximize)
+                };
+                if ui
+                    .button(label)
+                    .icon(icon)
+                    .icon_only()
+                    .ghost()
+                    .aria_label(label)
+                    .tooltip(label)
+                    .maximize_button()
+                    .clicked()
+                {
+                    ui.set_window_maximized(!maximized);
+                }
+                if ui
+                    .button("关闭到托盘")
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .ghost()
+                    .aria_label("关闭到托盘")
+                    .tooltip("关闭到托盘")
+                    .clicked()
+                {
+                    self.hide_to_tray();
                 }
             });
     }
