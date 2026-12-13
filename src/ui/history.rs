@@ -88,7 +88,10 @@ impl HistoryApp {
         }
 
         let mut moved = false;
-        let selecting = !self.detail_open && !ui.is_dialog_open("clear");
+        // 首次隐私提示也是模态弹层：打开时同样不能抢走列表的 Esc、方向键和 Enter。
+        let selecting = !self.detail_open
+            && !ui.is_dialog_open("clear")
+            && !ui.is_dialog_open("privacy");
         if selecting && ui.take_key(Key::Escape) {
             ui.hide_window();
         }
@@ -429,13 +432,19 @@ impl HistoryApp {
                     .text_size(15)
                     .font_semibold()
                     .tooltip(format_args!("{} 呼出", self.shortcut));
-                if self.paused {
-                    ui.text("●").text_color(theme.warning).text_sm();
-                    ui.text("已暂停").muted().text_sm();
+                // 用一个小圆形容器代替「●」文本，避免读屏把装饰字符念出来。
+                let (dot, label) = if self.paused {
+                    (theme.warning, "已暂停")
                 } else {
-                    ui.text("●").text_color(theme.success).text_sm();
-                    ui.text("监听中").muted().text_sm();
-                }
+                    (theme.success, "监听中")
+                };
+                ui.column()
+                    .w(7)
+                    .h(7)
+                    .rounded(4)
+                    .bg(dot)
+                    .children(|_| {});
+                ui.text(label).muted().text_sm();
 
                 ui.spacer();
 

@@ -223,6 +223,16 @@ Release 构建成功，`cargo test --locked --offline` 10 项通过，新增类�
 
 `cargo test --locked --offline` 19 项通过，其中 2 项覆盖偏好值与设置文本的往返、未知值回退。`cargo build --release --locked --offline` 成功，构建前需退出占用 exe 的旧实例。实机切换、重启恢复、自绘托盘菜单与首次隐私提示在深浅色下的对比度待手工复核。
 
+<a id="cpui-review"></a>
+
+### 3.5 CPUI 规范复核（2026-12-13）
+
+按 cpui 0.3.0 源码中的组件约定核对了历史面板、设置页、托盘菜单和首次隐私提示：图标按钮均带 `aria_label` 与 `tooltip`，`drag_window` 内的控件保留点击，列表使用 `row_key` 虚拟化，sheet 与 alert_dialog 只在触发时打开，颜色取自主题令牌。
+
+发现并修复：首次隐私提示打开时，列表仍处理 Esc、方向键和 Enter，`take_key` 会让弹层收不到 Esc；现已把 `privacy` 加入弹层判断。品牌栏状态点由「●」文本改为装饰圆点，避免读屏朗读符号。
+
+未处理：列表行缺少 `Role::ListItem` 与选中状态语义。cpui 0.3.0 的 `Container` 不暴露 `aria_role`，`Access.selected` 也未公开，需自定义 `Widget` 才能补齐。`cargo test --locked --offline` 19 项通过，Release 构建成功。
+
 ## 4. MVP 完成定义
 
 只有同时满足以下条件才称为 MVP 完成：
