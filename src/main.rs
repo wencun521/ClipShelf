@@ -18,7 +18,7 @@ use std::thread;
 use cpui::{Options, Shortcut};
 use cpui_desktop::{Acquired, GlobalShortcuts, SingleInstance};
 
-use app::{APPEARANCE_SETTING, APP_ID, DEFAULT_SHORTCUT, HistoryApp, Setup};
+use app::{ALWAYS_ON_TOP_SETTING, APPEARANCE_SETTING, APP_ID, DEFAULT_SHORTCUT, HistoryApp, Setup};
 use event::AppEvent;
 use infrastructure::database::{self, Reply};
 use session::{Session, print_item};
@@ -109,6 +109,13 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
             .flatten()
             .as_deref(),
     );
+    let always_on_top = app::always_on_top_from_setting(
+        session
+            .setting(ALWAYS_ON_TOP_SETTING)
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
 
     let app = HistoryApp::new(Setup {
         session,
@@ -118,11 +125,13 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
         shortcut,
         shortcut_error,
         appearance,
+        always_on_top,
     });
 
     let options = Options::new("ClipShelf")
         .decorations(false)
         .appearance(appearance)
+        .always_on_top(always_on_top)
         .size(460, 640)
         .min_size(460, 440)
         .centered()

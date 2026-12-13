@@ -553,6 +553,32 @@ impl HistoryApp {
 
                 ui.spacer();
 
+                let on_top = self.always_on_top;
+                let fixed = ui
+                    .button(if on_top {
+                        "取消固定窗口"
+                    } else {
+                        "固定窗口在最前"
+                    })
+                    .icon(IconName::Pin)
+                    .icon_only()
+                    .small();
+                let fixed = if on_top { fixed.primary() } else { fixed.ghost() };
+                if fixed
+                    .aria_label(if on_top {
+                        "取消固定窗口"
+                    } else {
+                        "固定窗口在最前"
+                    })
+                    .tooltip(if on_top {
+                        "取消固定窗口"
+                    } else {
+                        "固定窗口在最前"
+                    })
+                    .clicked()
+                {
+                    self.toggle_always_on_top(ui);
+                }
                 if ui
                     .button(if self.paused {
                         "恢复记录"

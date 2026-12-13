@@ -27,6 +27,8 @@ const CAPACITY_SETTING: &str = "capacity";
 const PRIVACY_SETTING: &str = "privacy_ack";
 /// 设置表里保存的主题偏好，值为 `system`、`light` 或 `dark`。
 pub(crate) const APPEARANCE_SETTING: &str = "appearance";
+/// 设置表里保存的窗口固定偏好，值为 `1` 或 `0`。
+pub(crate) const ALWAYS_ON_TOP_SETTING: &str = "always_on_top";
 pub(crate) const DEFAULT_SHORTCUT: &str = "mod-shift-v";
 const SHORTCUT_DESCRIPTION: &str = "唤出 ClipShelf";
 
@@ -150,6 +152,8 @@ pub struct HistoryApp {
     /// 主题偏好与保存反馈；启动时从设置表恢复。
     pub(crate) appearance: Appearance,
     pub(crate) appearance_status: String,
+    /// 主窗口是否固定在其他窗口之前，启动时从设置表恢复。
+    pub(crate) always_on_top: bool,
     /// 存储设置：当前数据库位置、是否由环境变量固定，以及改动反馈。
     pub(crate) storage_path: String,
     pub(crate) storage_locked: bool,
@@ -182,6 +186,8 @@ pub struct HistoryApp {
     dirty: bool,
     paste_target: Option<Target>,
     pending_paste: Option<PendingPaste>,
+    /// 窗口固定时的双击粘贴不隐藏面板，等待逻辑按「已隐藏」处理。
+    paste_keeps_open: bool,
     hide_requested: bool,
     quitting: bool,
 }
@@ -194,6 +200,7 @@ pub struct Setup {
     pub shortcut: Shortcut,
     pub shortcut_error: Option<String>,
     pub appearance: Appearance,
+    pub always_on_top: bool,
 }
 
 impl HistoryApp {
@@ -228,6 +235,7 @@ impl HistoryApp {
             autostart_status: String::new(),
             appearance: setup.appearance,
             appearance_status: String::new(),
+            always_on_top: setup.always_on_top,
             storage_path: String::new(),
             storage_locked: false,
             storage_status: String::new(),
@@ -257,6 +265,7 @@ impl HistoryApp {
             dirty: true,
             paste_target: Target::capture(),
             pending_paste: None,
+            paste_keeps_open: false,
             hide_requested: false,
             quitting: false,
         }
@@ -350,6 +359,8 @@ impl HistoryApp {
                         return;
                     }
                 };
+                // 固定窗口时双击粘贴保留面板，方便连续取用；其余情况仍按原行为隐藏。
+                let keep_open = matches!(action, Action::Paste(_)) && self.always_on_top;
                 if matches!(action, Action::Paste(_)) {
                     // 图片没有可复核的文本；文本和文件路径用正文复核。
                     let expected = match item.kind {
@@ -361,17 +372,23 @@ impl HistoryApp {
                         .ok_or("未找到原输入窗口")
                         .and_then(|target| target.begin(sequence, expected, ui.waker()));
                     match pending {
-                        Ok(request) => self.pending_paste = Some(request),
+                        Ok(request) => {
+                            self.pending_paste = Some(request);
+                            self.paste_keeps_open = keep_open;
+                        }
                         Err(reason) => {
                             self.status = reason.into();
                             return;
                         }
                     }
                 } else {
+                    self.paste_keeps_open = false;
                     self.status = "已复制到剪贴板".into();
                 }
                 self.dismiss_detail();
-                ui.hide_window();
+                if !keep_open {
+                    ui.hide_window();
+                }
             }
             Action::Pin(id, pinned) => {
                 match self.session.set_pinned(id, pinned) {
@@ -449,6 +466,7 @@ impl HistoryApp {
         // 每次呼出都刷新相对时间和最新记录。
         self.paste_target = Target::capture();
         self.pending_paste = None;
+        self.paste_keeps_open = false;
         self.dirty = true;
         app.show_window(Window::MAIN);
         app.focus_window(Window::MAIN);
@@ -663,6 +681,21 @@ impl HistoryApp {
         };
     }
 
+    /// 把主窗口固定在最前或取消固定，并写入设置；保存失败时窗口状态仍然生效。
+    pub(crate) fn toggle_always_on_top(&mut self, ui: &mut Ui<'_>) {
+        self.always_on_top = !self.always_on_top;
+        ui.set_always_on_top(self.always_on_top);
+        self.status = if self.always_on_top {
+            "窗口已固定在最前".to_string()
+        } else {
+            "已取消窗口固定".to_string()
+        };
+        let value = if self.always_on_top { "1" } else { "0" };
+        if let Err(err) = self.session.set_setting(ALWAYS_ON_TOP_SETTING, value) {
+            self.status = format!("窗口固定状态保存失败：{err}");
+        }
+    }
+
     /// 把数据库迁移到 `target` 并立即切换；结果写入存储分类的反馈。
     pub(crate) fn relocate_storage(&mut self, target: PathBuf) {
         if target == database::db_path() {
@@ -807,11 +840,14 @@ impl App for HistoryApp {
             }
         }
 
+        // 固定窗口的双击粘贴不隐藏面板：按「已隐藏」计时，只等 50ms 让前台切换完成。
+        let visible = app.is_window_visible(Window::MAIN) && !self.paste_keeps_open;
         if self.pending_paste.as_mut().is_some_and(|request| {
-            request.due(app.is_window_visible(Window::MAIN), app.waker())
+            request.due(visible, app.waker())
         })
             && let Some(request) = self.pending_paste.take()
         {
+            self.paste_keeps_open = false;
             self.status = match request.send() {
                 Ok(()) => "已发送粘贴请求".into(),
                 Err(reason) => reason.into(),
@@ -870,6 +906,11 @@ fn appearance_label(appearance: Appearance) -> &'static str {
         Appearance::Light => "浅色",
         Appearance::Dark => "深色",
     }
+}
+
+/// 窗口固定偏好：只有明确保存为 `1` 时才固定在最前。
+pub(crate) fn always_on_top_from_setting(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 /// 把屏幕物理坐标换算成 CPUI 的逻辑坐标，并把菜单完整放进工作区。
@@ -937,5 +978,12 @@ mod tests {
     fn unknown_appearance_follows_system() {
         assert_eq!(appearance_from_setting(None), Appearance::System);
         assert_eq!(appearance_from_setting(Some("sepia")), Appearance::System);
+    }
+
+    #[test]
+    fn always_on_top_setting_parses() {
+        assert!(always_on_top_from_setting(Some("1")));
+        assert!(!always_on_top_from_setting(Some("0")));
+        assert!(!always_on_top_from_setting(None));
     }
 }
