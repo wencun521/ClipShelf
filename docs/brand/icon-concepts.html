@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>应用图标概念 · 剪贴板历史管理器</title>
+<style>
+  :root {
+    --bg: #0c0f13;
+    --card: #15191f;
+    --card-2: #1a1f26;
+    --line: #262d36;
+    --ink: #e8ecf2;
+    --muted: #7d8895;
+    --accent: #4f8df7;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    padding: 56px 40px 72px;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+
+  header { margin-bottom: 40px; }
+  .eyebrow {
+    font-size: 12px; letter-spacing: .22em; text-transform: uppercase;
+    color: var(--accent); margin: 0 0 14px;
+  }
+  h1 { font-size: 34px; line-height: 1.25; margin: 0 0 14px; font-weight: 600; letter-spacing: -.01em; }
+  .lede { color: var(--muted); font-size: 14.5px; line-height: 1.8; max-width: 760px; margin: 0; }
+  .lede b { color: var(--ink); font-weight: 500; }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+    gap: 18px;
+    margin: 40px 0 0;
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 22px 22px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .top { display: flex; gap: 20px; align-items: flex-start; }
+  .stage {
+    width: 124px; height: 124px; flex: 0 0 auto;
+    display: grid; place-items: center;
+    background: radial-gradient(circle at 50% 30%, #232a33, #14181d 70%);
+    border-radius: 14px;
+    border: 1px solid #232a33;
+  }
+  .stage svg { width: 88px; height: 88px; display: block; }
+  .idx { font-size: 11px; letter-spacing: .18em; color: var(--muted); }
+  h2 { font-size: 17px; font-weight: 600; margin: 6px 0 8px; }
+  .desc { font-size: 13px; line-height: 1.7; color: var(--muted); margin: 0; }
+  .desc em { color: #b9c3cf; font-style: normal; }
+
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; }
+  .tags li {
+    font-size: 11px; color: #9aa6b4;
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 3px 9px; background: #1b2129;
+  }
+
+  .ladder { border-top: 1px solid var(--line); padding-top: 14px; display: grid; gap: 8px; }
+  .row { display: flex; align-items: center; gap: 16px; padding: 8px 10px; border-radius: 10px; }
+  .row .label { font-size: 11px; color: var(--muted); width: 68px; flex: 0 0 auto; }
+  .row .sizes { display: flex; align-items: flex-end; gap: 14px; }
+  .row .sizes svg { display: block; }
+  .light { background: #eef1f5; }
+  .light .label { color: #6b7683; }
+  .dark { background: #101216; }
+  .dark .label { color: #6b7683; }
+
+  .foot { margin-top: 44px; display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .panel { background: var(--card-2); border: 1px solid var(--line); border-radius: 16px; padding: 22px; }
+  .panel h3 { font-size: 13px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin: 0 0 16px; font-weight: 500; }
+  .specs { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 18px; margin: 0; }
+  .specs div { font-size: 13px; }
+  .specs dt { color: var(--muted); font-size: 11.5px; margin-bottom: 3px; }
+  .specs dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .swatches { display: flex; gap: 8px; margin-top: 4px; }
+  .sw { width: 28px; height: 28px; border-radius: 8px; border: 1px solid rgba(255,255,255,.12); }
+  ol.next { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; line-height: 1.9; }
+  ol.next b { color: var(--ink); font-weight: 500; }
+  .hint { margin: 28px 0 0; font-size: 12px; color: #5f6a77; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="gA" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0" stop-color="#4F8DF7"/>
+      <stop offset="1" stop-color="#1F55D4"/>
+    </linearGradient>
+    <linearGradient id="gS" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <g id="bg">
+      <rect width="64" height="64" rx="14" fill="url(#gA)"/>
+      <rect width="64" height="64" rx="14" fill="url(#gS)"/>
+    </g>
+
+    <!-- 01 纸夹 -->
+    <symbol id="c1" viewBox="0 0 64 64">
+      <use href="#bg"/>
+      <path d="M38 13V44a6 6 0 0 1-12 0V21a4.5 4.5 0 0 1 9 0v20"
+            fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+    </symbol>
+
+    <!-- 02 叠页 -->
+    <symbol id="c2" viewBox="0 0 64 64">
+      <use href="#bg"/>
+      <rect x="13" y="7" width="31" height="37" rx="7" fill="#fff" opacity=".30"/>
+      <rect x="18" y="12" width="31" height="37" rx="7" fill="#fff" opacity=".60"/>
+      <rect x="23" y="17" width="31" height="37" rx="7" fill="#fff"/>
+      <rect x="29" y="26" width="19" height="4" rx="2" fill="#2563EB"/>
+      <rect x="29" y="34" width="13" height="4" rx="2" fill="#2563EB"/>
+      <rect x="29" y="42" width="16" height="4" rx="2" fill="#2563EB"/>
+    </symbol>
+
+    <!-- 03 字母 C -->
+    <symbol id="c3" viewBox="0 0 64 64">
+      <use href="#bg"/>
+      <path d="M42.3 19.7A16 16 0 1 0 42.3 44.3"
+            fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round"/>
+    </symbol>
+
+    <!-- 04 剪贴板 -->
+    <symbol id="c4" viewBox="0 0 64 64">
+      <use href="#bg"/>
+      <rect x="16" y="12" width="32" height="42" rx="6" fill="none" stroke="#fff" stroke-width="4.5"/>
+      <rect x="25" y="7" width="14" height="11" rx="4" fill="#fff"/>
+      <rect x="23" y="26" width="18" height="3.5" rx="1.75" fill="#fff" opacity=".92"/>
+      <rect x="23" y="34" width="13" height="3.5" rx="1.75" fill="#fff" opacity=".92"/>
+      <rect x="23" y="42" width="16" height="3.5" rx="1.75" fill="#fff" opacity=".92"/>
+    </symbol>
+
+    <!-- 05 记录流 -->
+    <symbol id="c5" viewBox="0 0 64 64">
+      <use href="#bg"/>
+      <rect x="21" y="16" width="4" height="32" rx="2" fill="#fff" opacity=".5"/>
+      <circle cx="38" cy="20" r="5.5" fill="#fff"/>
+      <circle cx="38" cy="32" r="5.5" fill="#fff" opacity=".76"/>
+      <circle cx="38" cy="44" r="5.5" fill="#fff" opacity=".5"/>
+    </symbol>
+  </defs>
+</svg>
+
+<div class="wrap">
+  <header>
+    <p class="eyebrow">Icon concepts · v0.1</p>
+    <h1>应用图标 5 个方向</h1>
+    <p class="lede">
+      全部按 <b>64 网格</b>绘制，统一圆角与描边，共用同一蓝色底座——这一轮只比<b>形状</b>，
+      颜色、字体和图标系统等选定方向后再进品牌规范。每款都给了亮色/深色任务栏下
+      32 / 24 / 16 px 的实际观感，<b>16 px 站得住</b>的才值得往下做。
+    </p>
+  </header>
+
+  <main class="grid">
+    <article class="card">
+      <div class="top">
+        <div class="stage"><svg viewBox="0 0 64 64"><use href="#c1"/></svg></div>
+        <div>
+          <div class="idx">01</div>
+          <h2>纸夹</h2>
+          <p class="desc">延续当前托盘图标的记忆点，去掉三条文字线，只留一个干净的纸夹剪影。<em>改动最小、风险最低</em>，但从托盘到商店图标都算常见形。</p>
+          <ul class="tags"><li>延续现状</li><li>16px 清晰</li><li>偏保守</li></ul>
+        </div>
+      </div>
+      <div class="ladder">
+        <div class="row light"><span class="label">亮色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c1"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c1"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c1"/></svg>
+          </span>
+        </div>
+        <div class="row dark"><span class="label">深色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c1"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c1"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c1"/></svg>
+          </span>
+        </div>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="top">
+        <div class="stage"><svg viewBox="0 0 64 64"><use href="#c2"/></svg></div>
+        <div>
+          <div class="idx">02</div>
+          <h2>叠页</h2>
+          <p class="desc">三张错位堆叠的记录页，直接讲「历史累积」。<em>轮廓最独特</em>，远景也认得出；小尺寸下三层白块会略微发糊，需要靠间距拉开。</p>
+          <ul class="tags"><li>历史语义强</li><li>辨识度高</li><li>小尺寸需调</li></ul>
+        </div>
+      </div>
+      <div class="ladder">
+        <div class="row light"><span class="label">亮色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c2"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c2"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c2"/></svg>
+          </span>
+        </div>
+        <div class="row dark"><span class="label">深色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c2"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c2"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c2"/></svg>
+          </span>
+        </div>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="top">
+        <div class="stage"><svg viewBox="0 0 64 64"><use href="#c3"/></svg></div>
+        <div>
+          <div class="idx">03</div>
+          <h2>字母 C</h2>
+          <p class="desc">把纸夹的弯折抽象成一个字母 C，作为品牌缩写与记忆锚点。<em>最像「品牌」而不是「工具」</em>，代价是脱离上下文时语义偏弱。</p>
+          <ul class="tags"><li>强记忆点</li><li>可扩展 VI</li><li>语义偏抽象</li></ul>
+        </div>
+      </div>
+      <div class="ladder">
+        <div class="row light"><span class="label">亮色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c3"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c3"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c3"/></svg>
+          </span>
+        </div>
+        <div class="row dark"><span class="label">深色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c3"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c3"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c3"/></svg>
+          </span>
+        </div>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="top">
+        <div class="stage"><svg viewBox="0 0 64 64"><use href="#c4"/></svg></div>
+        <div>
+          <div class="idx">04</div>
+          <h2>剪贴板</h2>
+          <p class="desc">行业惯例形，用户零学习成本，<em>一眼知道是剪贴板工具</em>。但同类产品几乎都用它，品牌差异化最弱，容易被淹没。</p>
+          <ul class="tags"><li>零学习成本</li><li>最易识别</li><li>同质化</li></ul>
+        </div>
+      </div>
+      <div class="ladder">
+        <div class="row light"><span class="label">亮色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c4"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c4"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c4"/></svg>
+          </span>
+        </div>
+        <div class="row dark"><span class="label">深色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c4"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c4"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c4"/></svg>
+          </span>
+        </div>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="top">
+        <div class="stage"><svg viewBox="0 0 64 64"><use href="#c5"/></svg></div>
+        <div>
+          <div class="idx">05</div>
+          <h2>记录流</h2>
+          <p class="desc">一条时间轴加三个由亮到暗的节点，表达「按时间回取」。<em>和列表界面的语言同构</em>，越往下越旧；16 px 下退化为三个点，依然认得。</p>
+          <ul class="tags"><li>与界面同构</li><li>16px 稳</li><li>偏抽象</li></ul>
+        </div>
+      </div>
+      <div class="ladder">
+        <div class="row light"><span class="label">亮色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c5"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c5"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c5"/></svg>
+          </span>
+        </div>
+        <div class="row dark"><span class="label">深色</span>
+          <span class="sizes">
+            <svg width="32" height="32" viewBox="0 0 64 64"><use href="#c5"/></svg>
+            <svg width="24" height="24" viewBox="0 0 64 64"><use href="#c5"/></svg>
+            <svg width="16" height="16" viewBox="0 0 64 64"><use href="#c5"/></svg>
+          </span>
+        </div>
+      </div>
+    </article>
+  </main>
+
+  <section class="foot">
+    <div class="panel">
+      <h3>共享底座</h3>
+      <dl class="specs">
+        <div><dt>画布</dt><dd>64 × 64 网格</dd></div>
+        <div><dt>外圆角</dt><dd>r = 14（22%）</dd></div>
+        <div><dt>内容安全区</dt><dd>48 × 48，边距 8</dd></div>
+        <div><dt>主描边</dt><dd>5 – 6（最小 ≥ 4.5）</dd></div>
+        <div><dt>角帽</dt><dd>round，圆端点</dd></div>
+        <div><dt>底色</dt><dd>线性渐变，上亮下深</dd></div>
+        <div>
+          <dt>色值</dt>
+          <dd class="swatches">
+            <span class="sw" style="background:#4f8df7" title="#4F8DF7"></span>
+            <span class="sw" style="background:#2563eb" title="#2563EB"></span>
+            <span class="sw" style="background:#1f55d4" title="#1F55D4"></span>
+          </dd>
+        </div>
+        <div><dt>与现状关系</dt><dd>保留 #2563EB 强调色</dd></div>
+      </dl>
+    </div>
+
+    <div class="panel">
+      <h3>选定之后</h3>
+      <ol class="next">
+        <li>把选中方向做到底：<b>微调 5 轮</b>，重点看 16 / 24 px 与任务栏缩放。</li>
+        <li>产出全套资产：<b>SVG 母版 + 16–256 PNG + 多尺寸 ICO</b>，含深色与单色（托盘）版本。</li>
+        <li>写品牌规范：<b>色彩与语义色、字号阶梯、界面图标系统、托盘/标题栏/商店图用法与禁区</b>。</li>
+        <li>落地到代码：替换 <b>app.rs 里手绘的托盘图标</b>，统一窗口图标与设置页品牌区。</li>
+      </ol>
+    </div>
+  </section>
+
+  <p class="hint">提示：缩放到 100% 查看上方 16 px 效果，那才是托盘里的真实尺寸。</p>
+</div>
+</body>
+</html>

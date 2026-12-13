@@ -2,7 +2,7 @@
 
 use std::sync::mpsc::Receiver;
 
-use cpui::{App, AppControl, Bitmap, Options, Shortcut, Ui, Waker, Window};
+use cpui::{App, AppControl, Options, Shortcut, Ui, Waker, Window};
 use cpui_desktop::{
     Error as ShortcutError, Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray,
     TrayEvent,
@@ -527,7 +527,7 @@ impl App for HistoryApp {
         }
 
         if self.tray.is_none() {
-            match Tray::new(APP_ID, &icon()) {
+            match Tray::new(APP_ID, crate::ui::brand::icon()) {
                 Ok(tray) => {
                     if let Some(waker) = &self.waker {
                         tray.wake_with(waker.clone());
@@ -625,39 +625,6 @@ impl App for HistoryApp {
     }
 }
 
-/// 托盘图标：蓝底圆角矩形 + 白色纸夹，64 × 64。
-fn icon() -> Bitmap {
-    const SIZE: usize = 64;
-    let mut rgba = Vec::with_capacity(SIZE * SIZE * 4);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let px = x as f64 + 0.5;
-            let py = y as f64 + 0.5;
-            let board = rounded(px, py, 10.0, 10.0, 54.0, 54.0, 10.0);
-            let tab = rounded(px, py, 24.0, 4.0, 40.0, 18.0, 5.0);
-            let line = if (24.0..=40.0).contains(&px)
-                && [26.0, 34.0, 42.0].iter().any(|ly| (py - ly).abs() < 2.0)
-            {
-                1.0
-            } else {
-                0.0
-            };
-            let white = tab.max(line).max(0.0) * board;
-            rgba.extend([
-                mix(37, 255, white),
-                mix(99, 255, white),
-                mix(235, 255, white),
-                (board * 255.0) as u8,
-            ]);
-        }
-    }
-    Bitmap::from_rgba(SIZE as u32, SIZE as u32, rgba).expect("64 × 64 像素")
-}
-
-fn mix(base: u8, target: u8, t: f64) -> u8 {
-    (f64::from(base) + (f64::from(target) - f64::from(base)) * t.clamp(0.0, 1.0)) as u8
-}
-
 fn describe_shortcut_error(shortcut: Shortcut, err: &ShortcutError) -> String {
     match err {
         ShortcutError::Taken => format!("{shortcut} 已被其他程序占用"),
@@ -712,15 +679,4 @@ fn tray_menu_position(cursor_x: i32, cursor_y: i32) -> (f32, f32) {
         y = y.min(bottom - height).max(top);
     }
     (x / scale, y / scale)
-}
-
-/// 圆角矩形的覆盖率，边缘一像素抗锯齿。
-fn rounded(x: f64, y: f64, x0: f64, y0: f64, x1: f64, y1: f64, radius: f64) -> f64 {
-    let cx = (x0 + x1) / 2.0;
-    let cy = (y0 + y1) / 2.0;
-    let qx = (x - cx).abs() - ((x1 - x0) / 2.0 - radius);
-    let qy = (y - cy).abs() - ((y1 - y0) / 2.0 - radius);
-    let outside = qx.max(0.0).hypot(qy.max(0.0));
-    let distance = outside + qx.max(qy).min(0.0) - radius;
-    (0.5 - distance).clamp(0.0, 1.0)
 }

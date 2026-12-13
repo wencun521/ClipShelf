@@ -1,6 +1,6 @@
 # 技术架构设计
 
-- 文档版本：v0.4
+- 文档版本：v0.5
 - 更新日期：2026-12-13
 - 状态：阶段 3 进行中，当前差异见第 16 节
 - 对应需求：[requirements.md](requirements.md)
@@ -27,6 +27,7 @@
 | 内容哈希 | SHA-256 | 对原始 UTF-8 文本计算，用于去重 |
 | 并发 | 专用线程 + `std::sync::mpsc` | 首版不引入 Tokio |
 | UI 唤醒 | CPUI Waker | 后台事件到达后请求应用更新 |
+| 应用图标 | tauri-winres（build-dependency） | 把 `docs/brand/assets/app.ico` 写进 exe 资源段，需要 Windows SDK 的 `rc.exe` |
 | 开机启动 | Windows 当前用户启动项 | 不要求管理员权限 |
 
 `cpui` 与 `cpui-desktop` 使用相互匹配的版本。应用仓库应提交 `Cargo.lock`，升级前阅读变更日志并重新执行系统能力验证。
@@ -100,8 +101,11 @@ src/
     ├── history.rs          # 单列历史窗口、筛选、分页、详情 sheet、清空确认
     ├── settings.rs         # 独立设置页：侧边栏导航、快捷键、关于
     ├── tray_menu.rs        # 托盘右键菜单：CPUI 绘制的紧凑菜单窗口
+    ├── brand.rs            # 内嵌应用图标，托盘 / 窗口 / 设置页共用
     └── content_icon.rs     # 记录类型图标
 ```
+
+`build.rs` 只做一件事：用 `tauri-winres` 把 `docs/brand/assets/app.ico` 写进 exe 资源段。图标母版、导出脚本与规范都在 `docs/brand/`，见[品牌规范](brand/brand-guidelines.md)；代码只引用导出产物，不重复绘制图标。
 
 `app.rs` 同时维护列表行快照（`RowView`）与详情元信息，避免在每帧的 `ui()` 中重建字符串或扫描全文；约定见 [ui-design.md](ui-design.md) 第 6 节。
 
@@ -401,6 +405,7 @@ CREATE TABLE settings (
 - 写回抑制使用序列号 + 内容哈希，一次性生效；复制后隐藏窗口并关闭详情。
 - 双击记录尝试粘贴到原输入位置。时序见第 7.4 节，实测范围见 [T21](mvp-plan.md)。
 - UI 性能按 CPUI 建议处理：行快照与详情统计只在数据变化时生成，详情正文借用不克隆，sheet 只在触发时打开，列表使用记录 ID 作为 `row_key`，每帧文字使用 `format_args!`。动画流畅度以 release 构建评估。
+- 应用图标统一取自 `docs/brand/` 的导出资产：托盘与窗口用内嵌的 256 PNG（`ui/brand.rs`，只解码一次），exe 资源由 `build.rs` 写入，设置页「关于」按 32 px 展示同一份位图。
 
 与设计有出入、需要后续处理的部分：
 

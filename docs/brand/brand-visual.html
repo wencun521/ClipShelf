@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>品牌视觉规范 · 剪贴板历史管理器</title>
+<style>
+  :root {
+    --bg: #0c0f13;
+    --card: #15191f;
+    --line: #262d36;
+    --ink: #e8ecf2;
+    --muted: #7d8895;
+    --accent: #4f8df7;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    padding: 56px 40px 72px;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  section { margin-top: 56px; }
+  .eyebrow { font-size: 12px; letter-spacing: .22em; text-transform: uppercase; color: var(--accent); margin: 0 0 14px; }
+  h1 { font-size: 34px; line-height: 1.25; margin: 0 0 14px; font-weight: 600; letter-spacing: -.01em; }
+  h2 { font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); font-weight: 500; margin: 0 0 20px; }
+  h3 { font-size: 15px; font-weight: 600; margin: 0 0 6px; }
+  p { margin: 0; }
+  .lede { color: var(--muted); font-size: 14.5px; line-height: 1.8; max-width: 720px; }
+  .lede b { color: var(--ink); font-weight: 500; }
+
+  .hero { display: flex; gap: 40px; align-items: center; flex-wrap: wrap; margin-top: 34px; }
+  .tile { border-radius: 22px; display: grid; place-items: center; padding: 34px; border: 1px solid var(--line); }
+  .tile.dark { background: #101318; }
+  .tile.light { background: #f4f6f9; }
+  .tile svg { display: block; }
+  .hero .cap { font-size: 12px; color: var(--muted); margin-top: 10px; text-align: center; }
+  .hero .col { display: flex; flex-direction: column; }
+
+  .grid2 { display: grid; grid-template-columns: minmax(320px, 400px) 1fr; gap: 40px; align-items: start; }
+  .specs { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+  .specs li { display: flex; gap: 14px; font-size: 13.5px; line-height: 1.6; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .specs li:last-child { border: 0; }
+  .specs .k { color: var(--muted); flex: 0 0 96px; font-size: 12.5px; }
+  .specs .v { font-variant-numeric: tabular-nums; }
+  .specs .v em { color: var(--muted); font-style: normal; }
+
+  .ladder { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 26px 28px; display: grid; gap: 18px; }
+  .strip { display: flex; align-items: flex-end; gap: 26px; padding: 20px 22px; border-radius: 12px; min-height: 150px; }
+  .strip.light { background: #f4f6f9; }
+  .strip.dark { background: #0f1217; }
+  .strip .cell { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .strip .cell span { font-size: 10.5px; font-variant-numeric: tabular-nums; }
+  .strip.light .cell span { color: #6b7683; }
+  .strip.dark .cell span { color: #5f6a77; }
+  .strip svg { display: block; }
+
+  .swatches { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .sw { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .sw .chip { height: 76px; }
+  .sw .info { padding: 12px 14px 14px; }
+  .sw .hex { font-size: 12.5px; font-variant-numeric: tabular-nums; color: #b9c3cf; letter-spacing: .04em; }
+  .sw .role { font-size: 12.5px; margin-bottom: 4px; }
+  .sw .use { font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+
+  .type { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 8px 26px; }
+  .type .row { display: flex; align-items: baseline; gap: 24px; padding: 18px 0; border-bottom: 1px solid var(--line); }
+  .type .row:last-child { border: 0; }
+  .type .num { font-size: 11.5px; color: var(--muted); width: 64px; flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+  .type .sample { flex: 1; }
+  .type .note { font-size: 11.5px; color: var(--muted); flex: 0 0 150px; text-align: right; }
+
+  .rules { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+  .rule { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  .rule .demo { height: 104px; border-radius: 10px; display: grid; place-items: center; margin-bottom: 14px; background: #0f1217; overflow: hidden; }
+  .rule.light { background: #f4f6f9; }
+  .rule.light .demo { background: #ffffff; border: 1px solid #e3e8ef; }
+  .rule .tag { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; }
+  .rule.do .tag { color: #34d399; }
+  .rule.dont .tag { color: #f87171; }
+  .rule .txt { font-size: 12.5px; color: #b9c3cf; line-height: 1.7; margin-top: 6px; }
+  .rule.light .txt { color: #4b5563; }
+  .rule.light h3 { color: #111827; }
+
+  .files { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 10px 24px; }
+  .files .f { display: flex; gap: 18px; padding: 13px 0; border-bottom: 1px solid var(--line); font-size: 13px; align-items: baseline; }
+  .files .f:last-child { border: 0; }
+  .files .f a { color: #8fbaff; text-decoration: none; flex: 0 0 46%; }
+  .files .f a:hover { text-decoration: underline; }
+  .files .f .d { color: var(--muted); font-size: 12.5px; }
+  .foot { margin-top: 40px; font-size: 12px; color: #5f6a77; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4F8DF7"/>
+      <stop offset="1" stop-color="#1F55D4"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <symbol id="mark" viewBox="0 0 64 64">
+      <rect width="64" height="64" rx="14" fill="url(#bgGrad)"/>
+      <rect width="64" height="64" rx="14" fill="url(#sheen)"/>
+      <rect x="12" y="8" width="30" height="34" rx="7" fill="#FFFFFF" opacity=".32"/>
+      <rect x="17.5" y="13.5" width="30" height="35" rx="7" fill="#FFFFFF" opacity=".62"/>
+      <rect x="23" y="19" width="31" height="37" rx="7" fill="#FFFFFF"/>
+      <rect x="28" y="28" width="20" height="4" rx="2" fill="#2563EB"/>
+      <rect x="28" y="36" width="20" height="4" rx="2" fill="#2563EB"/>
+      <rect x="28" y="44" width="12" height="4" rx="2" fill="#2563EB"/>
+    </symbol>
+    <mask id="cutLines">
+      <rect width="64" height="64" fill="#FFFFFF"/>
+      <rect x="28" y="28" width="20" height="4" rx="2" fill="#000000"/>
+      <rect x="28" y="36" width="20" height="4" rx="2" fill="#000000"/>
+      <rect x="28" y="44" width="12" height="4" rx="2" fill="#000000"/>
+    </mask>
+    <g id="monoShape">
+      <g mask="url(#cutLines)">
+        <rect x="12" y="8" width="30" height="34" rx="7"/>
+        <rect x="17.5" y="13.5" width="30" height="35" rx="7"/>
+        <rect x="23" y="19" width="31" height="37" rx="7"/>
+      </g>
+    </g>
+  </defs>
+</svg>
+
+<div class="wrap">
+  <header>
+    <p class="eyebrow">Brand · v1.0 · 2026-12-13</p>
+    <h1>应用图标规范　叠页</h1>
+    <p class="lede">
+      三张错位的记录页，最上面一张带三条文本行——把「按时间堆积的记录，随时可取回」压进一个 64 网格。
+      它是托盘、标题栏、设置页和安装包的唯一品牌标记，<b>不允许在任何场景重新绘制或改色</b>。
+    </p>
+  </header>
+
+  <div class="hero">
+    <div class="col">
+      <div class="tile dark"><svg width="128" height="128" viewBox="0 0 64 64"><use href="#mark"/></svg></div>
+      <p class="cap">深色（默认任务栏）</p>
+    </div>
+    <div class="col">
+      <div class="tile light"><svg width="128" height="128" viewBox="0 0 64 64"><use href="#mark"/></svg></div>
+      <p class="cap">浅色</p>
+    </div>
+    <div class="col">
+      <div class="tile dark"><svg width="56" height="56" viewBox="0 0 64 64"><use href="#mark"/></svg></div>
+      <p class="cap">托盘实际尺寸</p>
+    </div>
+  </div>
+
+  <section>
+    <h2>构造</h2>
+    <div class="grid2">
+      <div class="tile dark" style="padding:0;border-radius:16px;overflow:hidden">
+        <svg width="360" height="360" viewBox="-6 -6 76 76">
+          <use href="#mark"/>
+          <g stroke="#FFFFFF" stroke-opacity=".16" stroke-width=".35">
+            <path d="M8 0V64M16 0V64M24 0V64M32 0V64M40 0V64M48 0V64M56 0V64"/>
+            <path d="M0 8H64M0 16H64M0 24H64M0 32H64M0 40H64M0 48H64M0 56H64"/>
+          </g>
+          <rect x="8" y="8" width="48" height="48" fill="none" stroke="#7CF5C4" stroke-opacity=".75" stroke-width=".5" stroke-dasharray="3 2"/>
+          <g stroke="#FFD166" stroke-width=".5">
+            <path d="M12 8V6M54 8V6M12 54V60M54 54V60"/>
+          </g>
+          <text x="32" y="-1.6" fill="#FFD166" font-size="3.4" text-anchor="middle" font-family="Segoe UI, sans-serif">42</text>
+          <text x="60.6" y="32.6" fill="#FFD166" font-size="3.4" font-family="Segoe UI, sans-serif">48</text>
+        </svg>
+      </div>
+      <ul class="specs">
+        <li><span class="k">画布</span><span class="v">64 × 64 网格，导出为方形位图</span></li>
+        <li><span class="k">底板</span><span class="v">圆角矩形，圆角 <b>r = 14</b>（边长 22%）<em>，不做圆形或超椭圆</em></span></li>
+        <li><span class="k">安全区</span><span class="v">8 – 56 共 48 × 48，图形实际占满 42 × 48</span></li>
+        <li><span class="k">叠页</span><span class="v">三张 <b>30 / 30 / 31</b> 宽，每张错位 <b>5.5</b>，圆角 r = 7，高 34 / 35 / 37</span></li>
+        <li><span class="k">层级</span><span class="v">白 32% → 62% → 100%，越前越实</span></li>
+        <li><span class="k">文本行</span><span class="v">宽 20 / 20 / 12，高 4，圆角 2，间距 4，色 <b>#2563EB</b>；纵向落在 28 / 36 / 44，保证 16 / 32 / 64 px 整像素对齐</span></li>
+        <li><span class="k">底板渐变</span><span class="v">#4F8DF7 → #1F55D4，自上而下；叠加 18% 白色高光，≤ 20px 时省略</span></li>
+      </ul>
+    </div>
+  </section>
+
+  <section>
+    <h2>尺寸阶梯</h2>
+    <div class="ladder">
+      <div class="strip light">
+        <div class="cell"><svg width="128" height="128" viewBox="0 0 64 64"><use href="#mark"/></svg><span>128</span></div>
+        <div class="cell"><svg width="64" height="64" viewBox="0 0 64 64"><use href="#mark"/></svg><span>64</span></div>
+        <div class="cell"><svg width="48" height="48" viewBox="0 0 64 64"><use href="#mark"/></svg><span>48</span></div>
+        <div class="cell"><svg width="32" height="32" viewBox="0 0 64 64"><use href="#mark"/></svg><span>32</span></div>
+        <div class="cell"><svg width="24" height="24" viewBox="0 0 64 64"><use href="#mark"/></svg><span>24</span></div>
+        <div class="cell"><svg width="20" height="20" viewBox="0 0 64 64"><use href="#mark"/></svg><span>20</span></div>
+        <div class="cell"><svg width="16" height="16" viewBox="0 0 64 64"><use href="#mark"/></svg><span>16</span></div>
+      </div>
+      <div class="strip dark">
+        <div class="cell"><svg width="128" height="128" viewBox="0 0 64 64"><use href="#mark"/></svg><span>128</span></div>
+        <div class="cell"><svg width="64" height="64" viewBox="0 0 64 64"><use href="#mark"/></svg><span>64</span></div>
+        <div class="cell"><svg width="48" height="48" viewBox="0 0 64 64"><use href="#mark"/></svg><span>48</span></div>
+        <div class="cell"><svg width="32" height="32" viewBox="0 0 64 64"><use href="#mark"/></svg><span>32</span></div>
+        <div class="cell"><svg width="24" height="24" viewBox="0 0 64 64"><use href="#mark"/></svg><span>24</span></div>
+        <div class="cell"><svg width="20" height="20" viewBox="0 0 64 64"><use href="#mark"/></svg><span>20</span></div>
+        <div class="cell"><svg width="16" height="16" viewBox="0 0 64 64"><use href="#mark"/></svg><span>16</span></div>
+      </div>
+      <p class="lede" style="font-size:12.5px">
+        16 px 是下限：叠页退化为三个错位台阶，三条文本行仍可分辨，这是刻意保留的最低可读量。低于 16 px 不再使用本图标。
+      </p>
+    </div>
+  </section>
+
+  <section>
+    <h2>单色版</h2>
+    <div class="ladder">
+      <div class="strip light" style="align-items:center">
+        <svg width="64" height="64" viewBox="0 0 64 64" fill="#1B2733"><use href="#monoShape"/></svg>
+        <svg width="32" height="32" viewBox="0 0 64 64" fill="#1B2733"><use href="#monoShape"/></svg>
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="#1B2733"><use href="#monoShape"/></svg>
+        <svg width="16" height="16" viewBox="0 0 64 64" fill="#1B2733"><use href="#monoShape"/></svg>
+      </div>
+      <div class="strip dark" style="align-items:center">
+        <svg width="64" height="64" viewBox="0 0 64 64" fill="#FFFFFF"><use href="#monoShape"/></svg>
+        <svg width="32" height="32" viewBox="0 0 64 64" fill="#FFFFFF"><use href="#monoShape"/></svg>
+        <svg width="24" height="24" viewBox="0 0 64 64" fill="#FFFFFF"><use href="#monoShape"/></svg>
+        <svg width="16" height="16" viewBox="0 0 64 64" fill="#FFFFFF"><use href="#monoShape"/></svg>
+      </div>
+      <p class="lede" style="font-size:12.5px">
+        单色版把三张卡片合并为一个剪影，文本行改为镂空，用于只能上一个颜色的场景（文档、印制品、非彩色托盘主题）。不做描边版。
+      </p>
+    </div>
+  </section>
+
+  <section>
+    <h2>色彩</h2>
+    <div class="swatches">
+      <div class="sw">
+        <div class="chip" style="background:linear-gradient(180deg,#4F8DF7,#1F55D4)"></div>
+        <div class="info"><div class="role">图标蓝</div><div class="hex">#4F8DF7 → #1F55D4</div><div class="use">仅用于应用图标底板，不进入界面</div></div>
+      </div>
+      <div class="sw">
+        <div class="chip" style="background:#2563EB"></div>
+        <div class="info"><div class="role">强调色 Primary</div><div class="hex">#2563EB</div><div class="use">主按钮、选中行左侧色条、链接、图标内文本行</div></div>
+      </div>
+      <div class="sw">
+        <div class="chip" style="background:#3B82F6"></div>
+        <div class="info"><div class="role">强调色（深色主题）</div><div class="hex">#3B82F6</div><div class="use">跟随系统深色时替换 Primary，保持对比度</div></div>
+      </div>
+      <div class="sw">
+        <div class="chip" style="background:#DC2626"></div>
+        <div class="info"><div class="role">危险 Danger</div><div class="hex">#DC2626</div><div class="use">删除、清空、不可恢复操作，不与强调色混用</div></div>
+      </div>
+      <div class="sw">
+        <div class="chip" style="background:#F59E0B"></div>
+        <div class="info"><div class="role">警示 Warn</div><div class="hex">#F59E0B</div><div class="use">暂停记录的橙点，只做状态提示</div></div>
+      </div>
+      <div class="sw">
+        <div class="chip" style="background:#1B2733"></div>
+        <div class="info"><div class="role">墨色 Ink</div><div class="hex">#1B2733</div><div class="use">单色图标（浅底），不用于正文文本</div></div>
+      </div>
+    </div>
+    <p class="lede" style="font-size:12.5px;margin-top:16px">
+      界面底色、卡片、边框与正文全部取自 CPUI 主题令牌（<b>background / surface / muted / border / accent / danger</b>），
+      不新增自定义中性色，浅色与深色跟随系统。
+    </p>
+  </section>
+
+  <section>
+    <h2>字号阶梯</h2>
+    <div class="type">
+      <div class="row">
+        <span class="num">18 / 600</span>
+        <span class="sample" style="font-size:18px;font-weight:600">快捷键设置</span>
+        <span class="note">页面与分区标题</span>
+      </div>
+      <div class="row">
+        <span class="num">15 / 400</span>
+        <span class="sample" style="font-size:15px">今天 14:32 把光标放到输入框，再按快捷键</span>
+        <span class="note">列表正文、设置行</span>
+      </div>
+      <div class="row">
+        <span class="num">13 / 400</span>
+        <span class="sample" style="font-size:13px;line-height:20px">详情抽屉里的原文按原样保留换行，超出高度独立滚动。</span>
+        <span class="note">详情正文、表单说明</span>
+      </div>
+      <div class="row">
+        <span class="num">12 / 400</span>
+        <span class="sample" style="font-size:12px;color:#8b96a3">3 分钟前 · 复制 4 次 · 128 字 · 6 行</span>
+        <span class="note">元信息、状态栏、徽章</span>
+      </div>
+    </div>
+    <p class="lede" style="font-size:12.5px;margin-top:16px">
+      字体沿用系统 UI 字体（Segoe UI Variable / 微软雅黑），不引入 Web 字体；数字使用等宽数字（tabular）。
+      界面图标使用 CPUI 内置线性 <b>IconName</b>（1.5 px 描边、跟随文字色），与应用图标是两套系统，<b>不要互相挪用</b>。
+    </p>
+  </section>
+
+  <section>
+    <h2>用法与禁区</h2>
+    <div class="rules">
+      <div class="rule do">
+        <div class="demo"><svg width="56" height="56" viewBox="0 0 64 64"><use href="#mark"/></svg></div>
+        <div class="tag">Do</div>
+        <h3>等比缩放</h3>
+        <p class="txt">只用导出的 16–256 位图或 SVG 母版，按整比例缩放。</p>
+      </div>
+      <div class="rule do">
+        <div class="demo" style="background:#f4f6f9"><svg width="56" height="56" viewBox="0 0 64 64"><use href="#mark"/></svg></div>
+        <div class="tag">Do</div>
+        <h3>自带底板</h3>
+        <p class="txt">图标已含蓝色底板，放到任何背景上都不再加底、描边或圆角裁切。</p>
+      </div>
+      <div class="rule do">
+        <div class="demo"><svg width="32" height="32" viewBox="0 0 64 64" fill="#FFFFFF"><use href="#monoShape"/></svg></div>
+        <div class="tag">Do</div>
+        <h3>需要单色时换版</h3>
+        <p class="txt">只能上一个颜色时用单色版，不要自己把彩色版去色。</p>
+      </div>
+      <div class="rule dont">
+        <div class="demo"><svg width="86" height="40" viewBox="0 0 64 64" preserveAspectRatio="none"><use href="#mark"/></svg></div>
+        <div class="tag">Don't</div>
+        <h3>拉伸变形</h3>
+        <p class="txt">任何非等比缩放都会破坏 5.5 的叠页间距。</p>
+      </div>
+      <div class="rule dont">
+        <div class="demo"><svg width="56" height="56" viewBox="0 0 64 64" style="filter:hue-rotate(150deg)"><use href="#mark"/></svg></div>
+        <div class="tag">Don't</div>
+        <h3>改色换色</h3>
+        <p class="txt">蓝色是品牌资产；换色等于换品牌，需要另立规范。</p>
+      </div>
+      <div class="rule dont">
+        <div class="demo"><svg width="56" height="56" viewBox="0 0 64 64" style="transform:rotate(-15deg)"><use href="#mark"/></svg></div>
+        <div class="tag">Don't</div>
+        <h3>旋转 · 镜像 · 加特效</h3>
+        <p class="txt">不加投影、发光、外描边，也不做透视角。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>资产</h2>
+    <div class="files">
+      <div class="f"><a href="assets/icon.svg">assets/icon.svg</a><span class="d">彩色母版，64 网格，改这个再重新导出</span></div>
+      <div class="f"><a href="assets/icon-mono-ink.svg">assets/icon-mono-ink.svg</a><span class="d">单色（浅底用，墨色 #1B2733）</span></div>
+      <div class="f"><a href="assets/icon-mono-white.svg">assets/icon-mono-white.svg</a><span class="d">单色（深底用，纯白）</span></div>
+      <div class="f"><a href="assets/app.ico">assets/app.ico</a><span class="d">多尺寸图标：16 / 20 / 24 / 32 / 40 / 48 / 64 / 128 / 256</span></div>
+      <div class="f"><a href="assets/export/icon-256.png">assets/export/icon-{16…256}.png</a><span class="d">9 个尺寸的透明底 PNG</span></div>
+      <div class="f"><a href="assets/export/icon-mono-ink-32.png">assets/export/icon-mono-*.png</a><span class="d">单色 16 / 24 / 32 / 48 / 64，墨色与白色各一套</span></div>
+      <div class="f"><a href="icon-concepts.html">icon-concepts.html</a><span class="d">比稿记录，5 个方向的原始方案</span></div>
+      <div class="f"><a href="tools/export-icons.ps1">tools/export-icons.ps1</a><span class="d">导出脚本：PNG 与 app.ico 一次生成，加 <code>-Qa</code> 出小尺寸对比图</span></div>
+    </div>
+  </section>
+
+  <p class="foot">规范条文见 brand-guidelines.md。修改图标前请先改本页参数，再重新生成导出资产。</p>
+</div>
+</body>
+</html>

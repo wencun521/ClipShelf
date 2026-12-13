@@ -13,6 +13,7 @@
 | 搜索、列表、键盘、弹层 | [history.rs](../src/ui/history.rs) 的 `history` | 零结果、重排、焦点、按键是否穿透 |
 | 数据刷新、详情快照、操作结果 | [app.rs](../src/app.rs) 的 `refresh`、`load_more`、`open_detail`、`perform` | 选中项、总数、错误反馈是否一致 |
 | 查询、写回、去重 | [session.rs](../src/session.rs)、[database.rs](../src/infrastructure/database.rs)、[clipboard.rs](../src/infrastructure/windows/clipboard.rs) | 原文保真、外部复制计数、内部写回抑制 |
+| 应用图标、品牌资产 | [brand.rs](../src/ui/brand.rs)、[docs/brand](brand/brand-guidelines.md) | 16 / 24 px 是否清晰，托盘缩放后是否发糊 |
 
 有关窗口尺寸、文案和交互设计，见 [界面设计](ui-design.md) 和 [布局决策](decisions/0003-ui-layout-and-detail-sheet.md)。线程和存储结构见 [技术架构](architecture.md)。
 

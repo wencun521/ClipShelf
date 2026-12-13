@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="剪贴板历史管理器（单色反白）">
+  <title>剪贴板历史管理器 · 单色反白</title>
+  <defs>
+    <mask id="cut">
+      <rect width="64" height="64" fill="#FFFFFF"/>
+      <rect x="28" y="28" width="20" height="4" rx="2" fill="#000000"/>
+      <rect x="28" y="36" width="20" height="4" rx="2" fill="#000000"/>
+      <rect x="28" y="44" width="12" height="4" rx="2" fill="#000000"/>
+    </mask>
+  </defs>
+  <g mask="url(#cut)" fill="#FFFFFF">
+    <rect x="12" y="8" width="30" height="34" rx="7"/>
+    <rect x="17.5" y="13.5" width="30" height="35" rx="7"/>
+    <rect x="23" y="19" width="31" height="37" rx="7"/>
+  </g>
+</svg>

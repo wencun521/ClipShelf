@@ -5,4 +5,5 @@
 # Local tooling
 .idea/
 .vscode/
+.trae-html-share-packages/
 *.log

@@ -145,10 +145,15 @@ impl HistoryApp {
                         }
                         SettingsSection::About => {
                             ui.text("关于").text_size(18).font_semibold();
-                            ui.text("剪贴板历史").font_semibold();
-                            ui.text(format_args!("版本 {}", env!("CARGO_PKG_VERSION")))
-                                .muted()
-                                .text_sm();
+                            ui.row().gap(12).items_center().children(|ui| {
+                                ui.image(super::brand::icon()).size(32, 32).alt("应用图标");
+                                ui.column().gap(2).children(|ui| {
+                                    ui.text("剪贴板历史").font_semibold();
+                                    ui.text(format_args!("版本 {}", env!("CARGO_PKG_VERSION")))
+                                        .muted()
+                                        .text_sm();
+                                });
+                            });
 
                             ui.separator();
 

@@ -22,6 +22,8 @@ cargo test                # 领域规则、SQLite、粘贴目标校验与按键�
 ```
 
 > CPUI 在 CPU 上渲染，界面动画的流畅度请以 release 构建为准；debug 构建会明显更慢。
+>
+> 构建时 `build.rs` 会用 `tauri-winres` 把 `docs/brand/assets/app.ico` 写进 exe，需要 Windows SDK 的 `rc.exe`（装 Visual Studio C++ 工具链时自带）。图标规范与导出脚本见[品牌规范](docs/brand/brand-guidelines.md)。
 
 日常使用可直接打开 `target\release\clipboard-history.exe`。Release 使用 Windows GUI 子系统，启动时不会新建终端。Debug 保留控制台。标题栏和品牌栏已合并，双击空白区可最大化或还原，右上角关闭按钮收进托盘。实测范围见[窗口验证记录](docs/mvp-plan.md#window-check)。
 
@@ -52,6 +54,7 @@ cargo test                # 领域规则、SQLite、粘贴目标校验与按键�
 | [界面设计](docs/ui-design.md) | 单列命令面板的结构、交互、状态和 CPUI 组件映射 |
 | [界面美化与性能验证方案](docs/ui-performance-plan.md) | 候选视觉规范、Release 性能预算、基线与回归方法 |
 | [Winc 界面调研与推进顺序](docs/winc-ui-notes.md) | Windows 启动、标题栏、主题和历史面板的取舍与验收 |
+| [品牌规范](docs/brand/brand-guidelines.md) | 应用图标「叠页」、色彩与字号、托盘与标题栏用法、落地清单 |
 | [ADR 0001：技术栈](docs/decisions/0001-technology-stack.md) | 选择 Rust、CPUI 和 SQLite 的原因、备选方案及风险 |
 | [ADR 0002：写回与计数](docs/decisions/0002-write-back-and-counting.md) | 写回剪贴板的循环抑制，以及复制次数为何不计内部写回 |
 | [ADR 0003：界面布局与详情](docs/decisions/0003-ui-layout-and-detail-sheet.md) | 单列命令面板、详情 sheet 的选择依据与性能约定 |
