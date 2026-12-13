@@ -12,6 +12,7 @@ ClipShelf 常驻系统托盘，自动记录复制过的文本。按下 `Ctrl + S
 | 界面 | CPUI 0.3，CPU 渲染，无 GPU 依赖 |
 | 存储 | 本地 SQLite（WAL），保存位置可迁移 |
 | 网络 | 不使用 |
+| 状态 | 早期预览 |
 | 许可 | MIT |
 
 ## 功能
@@ -111,7 +112,7 @@ $env:CLIPBOARD_HISTORY_DB = Join-Path $env:TEMP ("clipboard-ui-" + [guid]::NewGu
 cargo run --locked --release
 ```
 
-项目仍在阶段 3 收尾：窗口在 Windows 10 / 不同 DPI 下的表现、1 万条数据的整机性能、清空范围选择等尚未完成，进度见 [MVP 计划](docs/mvp-plan.md)。
+> ClipShelf 目前是早期预览版：Windows 10、高 DPI 和 10,000 条记录的性能仍在验证。已知限制见上方「当前边界」，详细验收记录在 [MVP 计划](docs/mvp-plan.md)。
 
 ## 致谢
 

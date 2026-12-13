@@ -330,10 +330,13 @@ impl HistoryApp {
                             ui.row().gap(12).items_center().children(|ui| {
                                 ui.image(super::brand::icon()).size(32, 32).alt("应用图标");
                                 ui.column().gap(2).children(|ui| {
-                                    ui.text("剪贴板历史").font_semibold();
-                                    ui.text(format_args!("版本 {}", env!("CARGO_PKG_VERSION")))
-                                        .muted()
-                                        .text_sm();
+                                    ui.text("ClipShelf").font_semibold();
+                                    ui.text(format_args!(
+                                        "剪贴板历史管理器 · 版本 {}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .muted()
+                                    .text_sm();
                                 });
                             });
 
@@ -449,7 +452,7 @@ impl HistoryApp {
                 ui.text("设置")
                     .text_size(15)
                     .font_semibold()
-                    .tooltip("剪贴板历史设置");
+                    .tooltip("ClipShelf 设置");
                 ui.spacer();
                 self.window_controls(ui);
             });

@@ -28,7 +28,7 @@ const PRIVACY_SETTING: &str = "privacy_ack";
 /// 设置表里保存的主题偏好，值为 `system`、`light` 或 `dark`。
 pub(crate) const APPEARANCE_SETTING: &str = "appearance";
 pub(crate) const DEFAULT_SHORTCUT: &str = "mod-shift-v";
-const SHORTCUT_DESCRIPTION: &str = "唤出剪贴板历史";
+const SHORTCUT_DESCRIPTION: &str = "唤出 ClipShelf";
 
 /// 容量上限的可设置范围，避免用户填出 0 或过大的值。
 pub(crate) const CAPACITY_MIN: i64 = 100;
@@ -388,7 +388,7 @@ impl HistoryApp {
         self.tray_menu_focused = false;
         self.detail_open = false;
         self.detail_item = None;
-        let options = Options::new("剪贴板历史")
+        let options = Options::new("ClipShelf")
             .decorations(false)
             .resizable(false)
             .skip_taskbar(true)
@@ -667,7 +667,7 @@ impl App for HistoryApp {
                     if let Some(waker) = &self.waker {
                         tray.wake_with(waker.clone());
                     }
-                    tray.set_tooltip("剪贴板历史");
+                    tray.set_tooltip("ClipShelf · 剪贴板历史");
                     self.tray = Some(tray);
                 }
                 Err(err) => self.status = format!("托盘不可用：{err}"),

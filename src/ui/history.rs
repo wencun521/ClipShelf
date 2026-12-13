@@ -414,7 +414,7 @@ impl HistoryApp {
                             .text_color(Color::hex(0xffffff));
                     });
 
-                ui.text("剪贴板历史")
+                ui.text("ClipShelf")
                     .text_size(15)
                     .font_semibold()
                     .tooltip(format_args!("{} 呼出", self.shortcut));

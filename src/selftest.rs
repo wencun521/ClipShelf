@@ -40,7 +40,7 @@ fn temp_db_path() -> PathBuf {
 }
 
 fn run_with(path: &PathBuf) -> Result<(), String> {
-    println!("== 剪贴板技术自检 ==");
+    println!("== ClipShelf 剪贴板技术自检 ==");
     println!("临时数据库：{}", path.display());
 
     let conn = database::open(path).map_err(|e| e.to_string())?;

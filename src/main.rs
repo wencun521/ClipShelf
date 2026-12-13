@@ -1,4 +1,4 @@
-//! 剪贴板历史管理器。默认启动桌面应用；`--console` 为无界面调试模式，
+//! ClipShelf：Windows 本地剪贴板历史管理器。默认启动桌面应用；`--console` 为无界面调试模式，
 //! `--selftest` 对真实 Win32 剪贴板链路做一次自检。
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -52,7 +52,7 @@ fn main() {
             use windows::core::{HSTRING, w};
             let message = HSTRING::from(err.to_string());
             unsafe {
-                let _ = MessageBoxW(None, &message, w!("剪贴板历史启动失败"), MB_ICONERROR);
+                let _ = MessageBoxW(None, &message, w!("ClipShelf 启动失败"), MB_ICONERROR);
             }
         }
         std::process::exit(1);
@@ -90,14 +90,14 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
         .and_then(|text| Shortcut::parse(&text))
         .unwrap_or(default_shortcut);
     let mut shortcut_error = shortcuts
-        .register(shortcut, "唤出剪贴板历史")
+        .register(shortcut, "唤出 ClipShelf")
         .err()
         .map(|e| e.to_string());
     // 保存的快捷键被占用时退回默认值，保证仍有全局入口。
     if shortcut_error.is_some() && shortcut != default_shortcut {
         shortcut = default_shortcut;
         shortcut_error = shortcuts
-            .register(shortcut, "唤出剪贴板历史")
+            .register(shortcut, "唤出 ClipShelf")
             .err()
             .map(|e| e.to_string());
     }
@@ -120,7 +120,7 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
         appearance,
     });
 
-    let options = Options::new("剪贴板历史")
+    let options = Options::new("ClipShelf")
         .decorations(false)
         .appearance(appearance)
         .size(460, 640)
@@ -139,7 +139,7 @@ fn run_console() -> Result<(), Box<dyn Error>> {
     let mut session = session;
     spawn_stdin_reader(event_tx);
 
-    println!("剪贴板历史管理器 · 控制台模式");
+    println!("ClipShelf · 控制台模式");
     println!("数据库：{}", database::db_path().display());
     println!("监听已启动。复制任意文本试试，输入 help 查看命令。\n");
 
