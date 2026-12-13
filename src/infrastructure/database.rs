@@ -19,12 +19,16 @@ pub enum Command {
         reply: Sender<Reply>,
     },
     List {
+        offset: u32,
         limit: u32,
+        pinned_only: bool,
         reply: Sender<Reply>,
     },
     Search {
         query: String,
+        offset: u32,
         limit: u32,
+        pinned_only: bool,
         reply: Sender<Reply>,
     },
     Get {
@@ -47,6 +51,9 @@ pub enum Command {
     Count {
         reply: Sender<Reply>,
     },
+    Counts {
+        reply: Sender<Reply>,
+    },
     Shutdown,
 }
 
@@ -56,12 +63,19 @@ pub enum Reply {
         is_new: bool,
         evicted: usize,
     },
-    Items(Vec<HistoryItem>),
+    Items {
+        items: Vec<HistoryItem>,
+        total: i64,
+    },
     Item(Option<HistoryItem>),
     Done {
         affected: usize,
     },
     Count(i64),
+    Counts {
+        total: i64,
+        pinned: i64,
+    },
     Error(String),
 }
 
@@ -86,11 +100,22 @@ pub fn run(conn: Connection, rx: Receiver<Command>) {
             Command::Upsert { text, reply } => {
                 respond(reply, upsert(&mut conn, &text));
             }
-            Command::List { limit, reply } => {
-                respond(reply, list(&conn, limit).map(Reply::Items));
+            Command::List {
+                offset,
+                limit,
+                pinned_only,
+                reply,
+            } => {
+                respond(reply, list(&conn, offset, limit, pinned_only));
             }
-            Command::Search { query, limit, reply } => {
-                respond(reply, search(&conn, &query, limit).map(Reply::Items));
+            Command::Search {
+                query,
+                offset,
+                limit,
+                pinned_only,
+                reply,
+            } => {
+                respond(reply, search(&conn, &query, offset, limit, pinned_only));
             }
             Command::Get { id, reply } => {
                 respond(reply, get(&conn, id).map(Reply::Item));
@@ -109,6 +134,9 @@ pub fn run(conn: Connection, rx: Receiver<Command>) {
             }
             Command::Count { reply } => {
                 respond(reply, count(&conn).map(Reply::Count));
+            }
+            Command::Counts { reply } => {
+                respond(reply, counts(&conn).map(|(total, pinned)| Reply::Counts { total, pinned }));
             }
             Command::Shutdown => break,
         }
@@ -262,18 +290,35 @@ fn trim(conn: &Connection) -> Result<usize, String> {
     .map_err(to_msg)
 }
 
-fn list(conn: &Connection, limit: u32) -> Result<Vec<HistoryItem>, String> {
+fn list(
+    conn: &Connection,
+    offset: u32,
+    limit: u32,
+    pinned_only: bool,
+) -> Result<Reply, String> {
+    let filter = if pinned_only { "WHERE is_pinned = 1" } else { "" };
+    let total: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM history_items {filter}"),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(to_msg)?;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {COLUMNS} FROM history_items
+              {filter}
               ORDER BY is_pinned DESC, last_copied_at DESC, id DESC
-              LIMIT ?1"
+              LIMIT ?1 OFFSET ?2"
         ))
         .map_err(to_msg)?;
     let rows = stmt
-        .query_map(params![limit], row_to_item)
+        .query_map(params![limit, offset], row_to_item)
         .map_err(to_msg)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(to_msg)
+    let items = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(to_msg)?;
+    Ok(Reply::Items { items, total })
 }
 
 /// 转义 LIKE 通配符，让用户输入按字面匹配。
@@ -290,19 +335,44 @@ fn like_pattern(query: &str) -> String {
     pattern
 }
 
-fn search(conn: &Connection, query: &str, limit: u32) -> Result<Vec<HistoryItem>, String> {
+fn search(
+    conn: &Connection,
+    query: &str,
+    offset: u32,
+    limit: u32,
+    pinned_only: bool,
+) -> Result<Reply, String> {
+    let pattern = like_pattern(query);
+    let filter = if pinned_only {
+        "AND is_pinned = 1"
+    } else {
+        ""
+    };
+    let total: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM history_items
+                  WHERE content LIKE ?1 ESCAPE '\\' {filter}"
+            ),
+            params![pattern],
+            |row| row.get(0),
+        )
+        .map_err(to_msg)?;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {COLUMNS} FROM history_items
-              WHERE content LIKE ?1 ESCAPE '\\'
+              WHERE content LIKE ?1 ESCAPE '\\' {filter}
               ORDER BY is_pinned DESC, last_copied_at DESC, id DESC
-              LIMIT ?2"
+              LIMIT ?2 OFFSET ?3"
         ))
         .map_err(to_msg)?;
     let rows = stmt
-        .query_map(params![like_pattern(query), limit], row_to_item)
+        .query_map(params![pattern, limit, offset], row_to_item)
         .map_err(to_msg)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(to_msg)
+    let items = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(to_msg)?;
+    Ok(Reply::Items { items, total })
 }
 
 fn get(conn: &Connection, id: i64) -> Result<Option<HistoryItem>, String> {
@@ -340,6 +410,15 @@ fn clear(conn: &Connection, include_pinned: bool) -> Result<usize, String> {
 fn count(conn: &Connection) -> Result<i64, String> {
     conn.query_row("SELECT COUNT(*) FROM history_items", [], |row| row.get(0))
         .map_err(to_msg)
+}
+
+fn counts(conn: &Connection) -> Result<(i64, i64), String> {
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(is_pinned), 0) FROM history_items",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .map_err(to_msg)
 }
 
 /// 只读查询，供自检在重开数据库后验证持久化。
@@ -403,11 +482,16 @@ mod tests {
         for text in ["a", "b", "c", "d"] {
             upsert(&mut conn, text).unwrap();
         }
-        let pinned_id = search(&conn, "d", 10).unwrap()[0].id;
+        let Reply::Items { items: hits, .. } = search(&conn, "d", 0, 10, false).unwrap() else {
+            panic!("unexpected reply");
+        };
+        let pinned_id = hits[0].id;
         set_pinned(&conn, pinned_id, true).unwrap();
         upsert(&mut conn, "e").unwrap();
 
-        let items = list(&conn, 10).unwrap();
+        let Reply::Items { items, .. } = list(&conn, 0, 10, false).unwrap() else {
+            panic!("unexpected reply");
+        };
         let contents: Vec<_> = items.iter().map(|i| i.content.as_str()).collect();
         // 容量 2 只约束非置顶：置顶的 d 保留，非置顶保留最新的 e、c。
         assert_eq!(contents, vec!["d", "e", "c"]);
@@ -415,11 +499,40 @@ mod tests {
     }
 
     #[test]
+    fn pages_and_pinned_filter_report_totals() {
+        let mut conn = memory_db();
+        for text in ["a", "b", "c"] {
+            upsert(&mut conn, text).unwrap();
+        }
+
+        let Reply::Items { items, total } = list(&conn, 1, 1, false).unwrap() else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(total, 3);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].content, "b");
+
+        let Reply::Items { items: hits, .. } = search(&conn, "b", 0, 10, false).unwrap() else {
+            panic!("unexpected reply");
+        };
+        set_pinned(&conn, hits[0].id, true).unwrap();
+
+        let Reply::Items { items, total } = list(&conn, 0, 10, true).unwrap() else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(total, 1);
+        assert_eq!(items[0].content, "b");
+        assert_eq!(counts(&conn).unwrap(), (3, 1));
+    }
+
+    #[test]
     fn search_escapes_wildcards() {
         let mut conn = memory_db();
         upsert(&mut conn, "100% done").unwrap();
         upsert(&mut conn, "100x done").unwrap();
-        let hits = search(&conn, "%", 10).unwrap();
+        let Reply::Items { items: hits, .. } = search(&conn, "%", 0, 10, false).unwrap() else {
+            panic!("unexpected reply");
+        };
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].content, "100% done");
     }

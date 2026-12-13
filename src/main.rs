@@ -87,8 +87,9 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
     });
 
     let options = Options::new("剪贴板历史")
-        .size(560, 620)
-        .min_size(420, 340)
+        .size(600, 640)
+        .min_size(460, 440)
+        .centered()
         .app_id(APP_ID);
     if let Err(err) = cpui::run(options, app) {
         return Err(format!("界面启动失败：{err}").into());

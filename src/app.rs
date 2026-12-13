@@ -11,13 +11,47 @@ use crate::domain::HistoryItem;
 use crate::event::AppEvent;
 use crate::infrastructure::database::Reply;
 use crate::infrastructure::windows::clipboard;
-use crate::session::Session;
+use crate::infrastructure::windows::paste::{PendingPaste, Target};
+use crate::session::{Session, fmt_relative_time};
 
 pub const APP_ID: &str = "com.local.clipboard-history";
+
+/// 历史列表的筛选条件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Filter {
+    All,
+    Pinned,
+}
+
+const PAGE_SIZE: u32 = 50;
+
+/// 列表行的展示快照，只在数据变化时重建，界面每帧直接读取。
+pub(crate) struct RowView {
+    pub(crate) id: i64,
+    pub(crate) preview: String,
+    pub(crate) meta: String,
+    pub(crate) pinned: bool,
+}
+
+impl RowView {
+    fn from_item(item: &HistoryItem) -> Self {
+        Self {
+            id: item.id,
+            preview: item.preview(240),
+            meta: format!(
+                "{} · {} 次复制",
+                fmt_relative_time(item.last_copied_at),
+                item.copy_count
+            ),
+            pinned: item.is_pinned,
+        }
+    }
+}
 
 /// 窗口内的用户操作，先收集再执行，避免在列表闭包里可变借用整个应用状态。
 pub(crate) enum Action {
     Copy(i64),
+    Paste(i64),
     Pin(i64, bool),
     Delete(i64),
     Clear,
@@ -33,11 +67,22 @@ pub struct HistoryApp {
     waker: Option<Waker>,
     pub(crate) query: String,
     pub(crate) items: Vec<HistoryItem>,
+    pub(crate) rows: Vec<RowView>,
+    pub(crate) total: i64,
+    pub(crate) stats: (i64, i64),
+    pub(crate) filter: Filter,
     pub(crate) selected: usize,
     pub(crate) status: String,
     pub(crate) paused: bool,
-    pub(crate) confirm_clear: bool,
+    pub(crate) detail_item: Option<HistoryItem>,
+    pub(crate) detail_time: String,
+    pub(crate) detail_chars: usize,
+    pub(crate) detail_lines: usize,
+    pub(crate) detail_open: bool,
+    pub(crate) hovered_row: Option<usize>,
     dirty: bool,
+    paste_target: Option<Target>,
+    pending_paste: Option<PendingPaste>,
     hide_requested: bool,
     quitting: bool,
 }
@@ -55,7 +100,7 @@ impl HistoryApp {
     pub fn new(setup: Setup) -> Self {
         let status = match &setup.shortcut_error {
             Some(err) => format!("全局快捷键注册失败：{err}"),
-            None => "监听中 · Enter 复制 · Esc 隐藏".to_string(),
+            None => "监听中".to_string(),
         };
         Self {
             session: setup.session,
@@ -67,53 +112,130 @@ impl HistoryApp {
             waker: None,
             query: String::new(),
             items: Vec::new(),
+            rows: Vec::new(),
+            total: 0,
+            stats: (0, 0),
+            filter: Filter::All,
             selected: 0,
             status,
             paused: false,
-            confirm_clear: false,
+            detail_item: None,
+            detail_time: String::new(),
+            detail_chars: 0,
+            detail_lines: 0,
+            detail_open: false,
+            hovered_row: None,
             dirty: true,
+            paste_target: Target::capture(),
+            pending_paste: None,
             hide_requested: false,
             quitting: false,
         }
     }
 
-    /// 从存储线程重新取一页记录；查询为空时按时间倒序。
+    /// 从存储线程重新取第一页记录；查询为空时按时间倒序。
     pub fn refresh(&mut self) {
+        let pinned_only = self.filter == Filter::Pinned;
         let reply = if self.query.trim().is_empty() {
-            self.session.list(200)
+            self.session.list(0, PAGE_SIZE, pinned_only)
         } else {
-            self.session.search(self.query.trim(), 200)
+            self.session.search(self.query.trim(), 0, PAGE_SIZE, pinned_only)
         };
         match reply {
-            Ok(items) => {
+            Ok((items, total)) => {
+                self.rows = items.iter().map(RowView::from_item).collect();
                 self.items = items;
+                self.total = total;
                 if self.selected >= self.items.len() {
                     self.selected = self.items.len().saturating_sub(1);
                 }
             }
             Err(err) => self.status = format!("读取失败：{err}"),
         }
+        match self.session.counts() {
+            Ok(stats) => self.stats = stats,
+            Err(err) => self.status = format!("读取失败：{err}"),
+        }
         self.dirty = false;
     }
 
-    pub(crate) fn perform(&mut self, action: Action) {
+    /// 在现有列表后面追加一页。
+    pub(crate) fn load_more(&mut self) {
+        if self.items.len() as i64 >= self.total {
+            return;
+        }
+        let offset = self.items.len() as u32;
+        let pinned_only = self.filter == Filter::Pinned;
+        let reply = if self.query.trim().is_empty() {
+            self.session.list(offset, PAGE_SIZE, pinned_only)
+        } else {
+            self.session
+                .search(self.query.trim(), offset, PAGE_SIZE, pinned_only)
+        };
+        match reply {
+            Ok((items, total)) => {
+                self.rows
+                    .extend(items.iter().map(RowView::from_item));
+                self.items.extend(items);
+                self.total = total;
+            }
+            Err(err) => self.status = format!("加载失败：{err}"),
+        }
+    }
+
+    /// 打开详情；记录已被删除时不打开。元信息在打开时算一次，避免每帧扫描全文。
+    pub(crate) fn open_detail(&mut self, id: i64) -> bool {
+        let Some(item) = self.items.iter().find(|item| item.id == id) else {
+            return false;
+        };
+        self.detail_time = fmt_relative_time(item.last_copied_at);
+        self.detail_chars = item.content.chars().count();
+        self.detail_lines = item.content.lines().count().max(1);
+        self.detail_item = Some(item.clone());
+        self.detail_open = true;
+        true
+    }
+
+    pub(crate) fn perform(&mut self, action: Action, ui: &mut Ui<'_>) {
         match action {
-            Action::Copy(id) => {
+            Action::Copy(id) | Action::Paste(id) => {
                 let Some(item) = self.items.iter().find(|item| item.id == id) else {
+                    self.status = "记录已失效".into();
                     return;
                 };
-                self.status = match self.session.write_back(&item.content) {
-                    Ok(()) => "已写回剪贴板".to_string(),
-                    Err(err) => format!("写回失败：{err}"),
+                let sequence = match self.session.write_back(&item.content) {
+                    Ok(sequence) => sequence,
+                    Err(err) => {
+                        self.status = format!("写回失败：{err}");
+                        return;
+                    }
                 };
-            }
-            Action::Pin(id, pinned) => match self.session.set_pinned(id, pinned) {
-                Ok(_) => {
-                    self.status = if pinned { "已置顶" } else { "已取消置顶" }.to_string();
-                    self.refresh();
+                if matches!(action, Action::Paste(_)) {
+                    let pending = self.paste_target.ok_or("未找到原输入窗口")
+                        .and_then(|target| target.begin(sequence, &item.content, ui.waker()));
+                    match pending {
+                        Ok(request) => self.pending_paste = Some(request),
+                        Err(reason) => {
+                            self.status = reason.into();
+                            return;
+                        }
+                    }
+                } else {
+                    self.status = "已复制到剪贴板".into();
                 }
-                Err(err) => self.status = err,
-            },
+                self.detail_open = false;
+                ui.hide_window();
+            }
+            Action::Pin(id, pinned) => {
+                match self.session.set_pinned(id, pinned) {
+                    Ok(_) => {
+                        self.status = if pinned { "已置顶" } else { "已取消置顶" }.to_string();
+                        self.detail_open = false;
+                        self.refresh();
+                    }
+                    Err(err) => self.status = err,
+                }
+            }
             Action::Delete(id) => match self.session.delete(id) {
                 Ok(affected) => {
                     self.status = if affected > 0 {
@@ -121,6 +243,7 @@ impl HistoryApp {
                     } else {
                         "记录不存在".to_string()
                     };
+                    self.detail_open = false;
                     self.refresh();
                 }
                 Err(err) => self.status = err,
@@ -128,6 +251,7 @@ impl HistoryApp {
             Action::Clear => match self.session.clear(false) {
                 Ok(affected) => {
                     self.status = format!("已清空 {affected} 条非置顶记录");
+                    self.detail_open = false;
                     self.refresh();
                 }
                 Err(err) => self.status = err,
@@ -140,7 +264,7 @@ impl HistoryApp {
         self.status = if self.paused {
             "已暂停记录".to_string()
         } else {
-            "已恢复记录".to_string()
+            "监听中".to_string()
         };
         self.sync_tray();
     }
@@ -174,12 +298,18 @@ impl HistoryApp {
         if !app.windows().contains(&Window::MAIN) {
             return;
         }
+        // 每次呼出都刷新相对时间和最新记录。
+        self.paste_target = Target::capture();
+        self.pending_paste = None;
+        self.dirty = true;
         app.show_window(Window::MAIN);
         app.focus_window(Window::MAIN);
     }
 
     fn toggle_window(&mut self, app: &mut AppControl<'_>) {
         if app.is_window_visible(Window::MAIN) {
+            self.detail_open = false;
+            self.detail_item = None;
             app.hide_window(Window::MAIN);
         } else {
             self.show_window(app);
@@ -291,7 +421,7 @@ impl App for HistoryApp {
                 }
                 AppEvent::ListenerReady => {
                     if self.status.starts_with("监听") {
-                        self.status = "监听中 · Enter 复制 · Esc 隐藏".to_string();
+                        self.status = "监听中".to_string();
                     }
                 }
                 AppEvent::ListenerStopped(reason) => {
@@ -301,12 +431,24 @@ impl App for HistoryApp {
             }
         }
 
+        if self.pending_paste.as_mut().is_some_and(|request| {
+            request.due(app.is_window_visible(Window::MAIN), app.waker())
+        })
+            && let Some(request) = self.pending_paste.take()
+        {
+            self.status = match request.send() {
+                Ok(()) => "已发送粘贴请求".into(),
+                Err(reason) => reason.into(),
+            };
+        }
         if self.dirty {
             self.refresh();
         }
 
         if self.hide_requested {
             self.hide_requested = false;
+            self.detail_open = false;
+            self.detail_item = None;
             app.hide_window(Window::MAIN);
         }
     }

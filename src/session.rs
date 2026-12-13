@@ -4,6 +4,8 @@ use std::error::Error;
 use std::io::{self, Write};
 use std::sync::mpsc::{self, Sender};
 
+use chrono::Datelike;
+
 use crate::domain::HistoryItem;
 use crate::domain::service::content_hash;
 use crate::infrastructure::database::{Command, Reply};
@@ -43,21 +45,48 @@ impl Session {
         })
     }
 
-    pub fn list(&self, limit: u32) -> Result<Vec<HistoryItem>, String> {
-        match self.call(|reply| Command::List { limit, reply })? {
-            Reply::Items(items) => Ok(items),
+    pub fn list(
+        &self,
+        offset: u32,
+        limit: u32,
+        pinned_only: bool,
+    ) -> Result<(Vec<HistoryItem>, i64), String> {
+        match self.call(|reply| Command::List {
+            offset,
+            limit,
+            pinned_only,
+            reply,
+        })? {
+            Reply::Items { items, total } => Ok((items, total)),
             Reply::Error(err) => Err(err),
             _ => Err("意外的存储回复".into()),
         }
     }
 
-    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<HistoryItem>, String> {
+    pub fn search(
+        &self,
+        query: &str,
+        offset: u32,
+        limit: u32,
+        pinned_only: bool,
+    ) -> Result<(Vec<HistoryItem>, i64), String> {
         match self.call(|reply| Command::Search {
             query: query.to_string(),
+            offset,
             limit,
+            pinned_only,
             reply,
         })? {
-            Reply::Items(items) => Ok(items),
+            Reply::Items { items, total } => Ok((items, total)),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    /// 全部记录数，以及其中置顶的记录数。
+    pub fn counts(&self) -> Result<(i64, i64), String> {
+        match self.call(|reply| Command::Counts { reply })? {
+            Reply::Counts { total, pinned } => Ok((total, pinned)),
             Reply::Error(err) => Err(err),
             _ => Err("意外的存储回复".into()),
         }
@@ -91,13 +120,13 @@ impl Session {
     }
 
     /// 写回剪贴板并登记抑制信息：序列号 + 内容哈希，双重兜底。
-    pub fn write_back(&mut self, text: &str) -> Result<(), String> {
+    pub fn write_back(&mut self, text: &str) -> Result<u32, String> {
         let seq = crate::infrastructure::windows::clipboard::write_text(text)?;
         self.suppression = Some(Suppression {
             hash: content_hash(text),
             seq,
         });
-        Ok(())
+        Ok(seq)
     }
 
     /// 判定这次系统通知是否由本应用写回触发；匹配后清空预期，避免误吞后续外部复制。
@@ -125,10 +154,12 @@ impl Session {
             "quit" | "exit" | "q" | "退出" => return Ok(true),
             "list" | "ls" => {
                 let limit = parse_limit(rest.first().copied()).unwrap_or(50);
-                match self.call(|reply| Command::List { limit, reply })? {
-                    Reply::Items(items) => print_items(&items),
-                    Reply::Error(err) => println!("✗ {err}"),
-                    _ => {}
+                match self.list(0, limit, false) {
+                    Ok((items, total)) => {
+                        print_items(&items);
+                        println!("（共 {total} 条）");
+                    }
+                    Err(err) => println!("✗ {err}"),
                 }
             }
             "search" | "find" => {
@@ -136,14 +167,12 @@ impl Session {
                 if query.is_empty() {
                     println!("用法：search <关键词>");
                 } else {
-                    match self.call(|reply| Command::Search {
-                        query,
-                        limit: 50,
-                        reply,
-                    })? {
-                        Reply::Items(items) => print_items(&items),
-                        Reply::Error(err) => println!("✗ {err}"),
-                        _ => {}
+                    match self.search(&query, 0, 50, false) {
+                        Ok((items, total)) => {
+                            print_items(&items);
+                            println!("（匹配 {total} 条）");
+                        }
+                        Err(err) => println!("✗ {err}"),
                     }
                 }
             }
@@ -274,6 +303,36 @@ pub fn fmt_time(timestamp: i64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "-".to_string())
+}
+
+/// 列表里的相对时间：刚刚、N 分钟前、今天 14:32、昨天 18:04、12月10日。
+pub fn fmt_relative_time(timestamp: i64) -> String {
+    let Some(utc) = chrono::DateTime::from_timestamp(timestamp, 0) else {
+        return "-".to_string();
+    };
+    let local = utc.with_timezone(&chrono::Local);
+    let now = chrono::Local::now();
+    let seconds = (now.timestamp() - local.timestamp()).max(0);
+    if seconds < 60 {
+        return "刚刚".to_string();
+    }
+    if seconds < 3_600 {
+        return format!("{} 分钟前", seconds / 60);
+    }
+    if seconds < 6 * 3_600 {
+        return format!("{} 小时前", seconds / 3_600);
+    }
+    let today = now.date_naive();
+    let day = local.date_naive();
+    if day == today {
+        format!("今天 {}", local.format("%H:%M"))
+    } else if day == today - chrono::Duration::days(1) {
+        format!("昨天 {}", local.format("%H:%M"))
+    } else if day.year() == today.year() {
+        format!("{}月{}日", day.month(), day.day())
+    } else {
+        format!("{}年{}月{}日", day.year(), day.month(), day.day())
+    }
 }
 
 fn print_help() {

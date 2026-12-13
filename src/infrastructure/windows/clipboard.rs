@@ -196,18 +196,19 @@ pub fn write_text(text: &str) -> Result<u32, String> {
             let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
             return Err(format!("OpenClipboard: {err}"));
         }
-        let result = (|| -> Result<(), String> {
+        let result = (|| -> Result<u32, String> {
             EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
             // 成功后所有权转移给系统，不能再释放 hmem。
             SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0)))
                 .map_err(|e| format!("SetClipboardData: {e}"))?;
-            Ok(())
+            // Windows 可能在关闭剪贴板时才更新序列号。
+            Ok(GetClipboardSequenceNumber())
         })();
         let _ = CloseClipboard();
-        if let Err(err) = result {
+        if result.is_err() {
             let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
-            return Err(err);
         }
-        Ok(GetClipboardSequenceNumber())
+        // 关闭时序列号可能再次变化，在实际粘贴前统一复核正文。
+        result
     }
 }
