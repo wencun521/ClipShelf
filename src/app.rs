@@ -2,7 +2,7 @@
 
 use std::sync::mpsc::Receiver;
 
-use cpui::{App, AppControl, Options, Shortcut, Ui, Waker, Window};
+use cpui::{App, AppControl, Appearance, Options, Shortcut, Ui, Waker, Window};
 use cpui_desktop::{
     Error as ShortcutError, Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray,
     TrayEvent,
@@ -24,6 +24,8 @@ const SHORTCUT_SETTING: &str = "shortcut";
 const CAPACITY_SETTING: &str = "capacity";
 /// 首次使用的隐私提示是否已确认。
 const PRIVACY_SETTING: &str = "privacy_ack";
+/// 设置表里保存的主题偏好，值为 `system`、`light` 或 `dark`。
+pub(crate) const APPEARANCE_SETTING: &str = "appearance";
 pub(crate) const DEFAULT_SHORTCUT: &str = "mod-shift-v";
 const SHORTCUT_DESCRIPTION: &str = "唤出剪贴板历史";
 
@@ -49,6 +51,7 @@ pub(crate) enum SettingsSection {
     Shortcut,
     Capacity,
     Startup,
+    Appearance,
     About,
 }
 
@@ -106,6 +109,9 @@ pub struct HistoryApp {
     /// 开机启动的当前状态与改动反馈。
     pub(crate) autostart: bool,
     pub(crate) autostart_status: String,
+    /// 主题偏好与保存反馈；启动时从设置表恢复。
+    pub(crate) appearance: Appearance,
+    pub(crate) appearance_status: String,
     /// 首次启动时是否还需要展示隐私提示。
     pub(crate) privacy_pending: bool,
     pub(crate) shortcut_status: String,
@@ -143,6 +149,7 @@ pub struct Setup {
     pub shortcuts: GlobalShortcuts,
     pub shortcut: Shortcut,
     pub shortcut_error: Option<String>,
+    pub appearance: Appearance,
 }
 
 impl HistoryApp {
@@ -175,6 +182,8 @@ impl HistoryApp {
             capacity_status: String::new(),
             autostart: false,
             autostart_status: String::new(),
+            appearance: setup.appearance,
+            appearance_status: String::new(),
             privacy_pending,
             shortcut_status: String::new(),
             tray: None,
@@ -376,6 +385,7 @@ impl HistoryApp {
             .skip_taskbar(true)
             .always_on_top(true)
             .focused(true)
+            .appearance(self.appearance)
             .position(x, y)
             .size(TRAY_MENU_SIZE.0, TRAY_MENU_SIZE.1);
         app.open_window(Window::named(TRAY_MENU_WINDOW), options);
@@ -406,6 +416,7 @@ impl HistoryApp {
         self.shortcut_status.clear();
         self.capacity_status.clear();
         self.autostart_status.clear();
+        self.appearance_status.clear();
         self.capacity = self
             .session
             .setting(CAPACITY_SETTING)
@@ -549,6 +560,19 @@ impl HistoryApp {
             }
             Err(err) => self.autostart_status = format!("设置失败：{err}"),
         }
+    }
+
+    /// 立即切换主题并写入设置；保存失败时主题仍然生效，只提示错误。
+    pub(crate) fn apply_appearance(&mut self, appearance: Appearance, ui: &mut Ui<'_>) {
+        self.appearance = appearance;
+        ui.set_appearance(appearance);
+        self.appearance_status = match self
+            .session
+            .set_setting(APPEARANCE_SETTING, appearance_setting_value(appearance))
+        {
+            Ok(()) => format!("已切换为「{}」，重启后保持。", appearance_label(appearance)),
+            Err(err) => format!("已切换，但保存失败：{err}"),
+        };
     }
 
     /// 隐私提示确认后写入标记，之后不再出现。
@@ -717,6 +741,31 @@ fn describe_shortcut_error(shortcut: Shortcut, err: &ShortcutError) -> String {
     }
 }
 
+/// 主题偏好：缺失或无法识别时跟随系统。
+pub(crate) fn appearance_from_setting(value: Option<&str>) -> Appearance {
+    match value {
+        Some("light") => Appearance::Light,
+        Some("dark") => Appearance::Dark,
+        _ => Appearance::System,
+    }
+}
+
+fn appearance_setting_value(appearance: Appearance) -> &'static str {
+    match appearance {
+        Appearance::System => "system",
+        Appearance::Light => "light",
+        Appearance::Dark => "dark",
+    }
+}
+
+fn appearance_label(appearance: Appearance) -> &'static str {
+    match appearance {
+        Appearance::System => "跟随系统",
+        Appearance::Light => "浅色",
+        Appearance::Dark => "深色",
+    }
+}
+
 /// 把屏幕物理坐标换算成 CPUI 的逻辑坐标，并把菜单完整放进工作区。
 fn tray_menu_position(cursor_x: i32, cursor_y: i32) -> (f32, f32) {
     use windows::Win32::Foundation::POINT;
@@ -762,4 +811,25 @@ fn tray_menu_position(cursor_x: i32, cursor_y: i32) -> (f32, f32) {
         y = y.min(bottom - height).max(top);
     }
     (x / scale, y / scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_setting_round_trip() {
+        for appearance in [Appearance::System, Appearance::Light, Appearance::Dark] {
+            assert_eq!(
+                appearance_from_setting(Some(appearance_setting_value(appearance))),
+                appearance
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_appearance_follows_system() {
+        assert_eq!(appearance_from_setting(None), Appearance::System);
+        assert_eq!(appearance_from_setting(Some("sepia")), Appearance::System);
+    }
 }

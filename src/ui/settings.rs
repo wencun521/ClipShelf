@@ -1,6 +1,6 @@
 //! 设置页：左侧分类导航，右侧设置区。
 
-use cpui::{IconName, Key, KeyCode, Shortcut, Ui};
+use cpui::{Appearance, IconName, Key, KeyCode, Shortcut, Ui};
 
 use crate::app::{CAPACITY_MAX, CAPACITY_MIN, HistoryApp, SettingsSection};
 
@@ -56,9 +56,12 @@ impl HistoryApp {
         let capacity_status = self.capacity_status.clone();
         let mut autostart = self.autostart;
         let autostart_status = self.autostart_status.clone();
+        let mut appearance = self.appearance;
+        let appearance_status = self.appearance_status.clone();
         let stats = self.stats;
         let (mut begin, mut cancel, mut reset) = (false, false, false);
         let (mut save_capacity, mut toggle_autostart) = (false, false);
+        let mut save_appearance = false;
 
         ui.row().w_fill().fill().children(|ui| {
             ui.column()
@@ -77,6 +80,8 @@ impl HistoryApp {
                             .icon(IconName::Database);
                         ui.sidebar_item(&mut section, SettingsSection::Startup, "启动")
                             .icon(IconName::Power);
+                        ui.sidebar_item(&mut section, SettingsSection::Appearance, "外观")
+                            .icon(IconName::Contrast);
                         ui.sidebar_item(&mut section, SettingsSection::About, "关于")
                             .icon(IconName::Info);
                     });
@@ -216,6 +221,38 @@ impl HistoryApp {
                                 .muted()
                                 .text_sm();
                         }
+                        SettingsSection::Appearance => {
+                            ui.text("外观").text_size(18).font_semibold();
+                            ui.text("选择界面主题，切换后立即生效；跟随系统会使用 Windows 的深浅色设置。")
+                                .muted()
+                                .text_sm();
+
+                            ui.row().w_fill().items_center().children(|ui| {
+                                save_appearance = ui
+                                    .segmented(&mut appearance)
+                                    .aria_label("界面主题")
+                                    .children(|group| {
+                                        group
+                                            .item(Appearance::System, "跟随系统")
+                                            .icon(IconName::Monitor);
+                                        group.item(Appearance::Light, "浅色").icon(IconName::Sun);
+                                        group.item(Appearance::Dark, "深色").icon(IconName::Moon);
+                                    });
+                                ui.spacer();
+                            });
+
+                            if !appearance_status.is_empty() {
+                                ui.text(&appearance_status)
+                                    .text_sm()
+                                    .text_color(theme.accent);
+                            }
+
+                            ui.separator();
+
+                            ui.text("主题只影响本机界面外观，不改变记录内容，也不需要网络。")
+                                .muted()
+                                .text_sm();
+                        }
                         SettingsSection::About => {
                             ui.text("关于").text_size(18).font_semibold();
                             ui.row().gap(12).items_center().children(|ui| {
@@ -260,8 +297,12 @@ impl HistoryApp {
         self.settings_section = section;
         // 加减与输入改的是本帧副本，回写后下一帧才会显示新值；落库仍等「保存」。
         self.capacity = capacity;
+        self.appearance = appearance;
         if save_capacity {
             self.apply_capacity(capacity);
+        }
+        if save_appearance {
+            self.apply_appearance(appearance, ui);
         }
         if toggle_autostart {
             self.apply_autostart(autostart);

@@ -74,7 +74,7 @@ if confirmed {
 
 ## 4. 后续建议：设置与主题
 
-当前跟随系统外观。设置页是独立页面：左侧 `sidebar_item` 分类导航，右侧为对应设置区。CPUI 的侧边栏条目用 `theme.muted` 画选中和悬停底色；若侧边栏容器也使用 `muted`，选中态会与背景重合，需通过 `ui.with_theme` 给条目主题的 `muted` 混入少量强调色。全局快捷键已支持录制与持久化（`settings.shortcut`，默认 `mod-shift-v`）：录制时先注销旧快捷键，从 `ui.input().shortcuts` 读取组合键，注册成功才保存；取消或离开设置页恢复旧快捷键。其余设置项尚未实现。
+当前默认跟随系统外观，设置页「外观」可切换跟随系统／浅色／深色并持久化。设置页是独立页面：左侧 `sidebar_item` 分类导航，右侧为对应设置区。CPUI 的侧边栏条目用 `theme.muted` 画选中和悬停底色；若侧边栏容器也使用 `muted`，选中态会与背景重合，需通过 `ui.with_theme` 给条目主题的 `muted` 混入少量强调色。全局快捷键已支持录制与持久化（`settings.shortcut`，默认 `mod-shift-v`）：录制时先注销旧快捷键，从 `ui.input().shortcuts` 读取组合键，注册成功才保存；取消或离开设置页恢复旧快捷键。主题偏好存于 `settings.appearance`（`system`／`light`／`dark`），启动时用 `Options::appearance` 恢复，切换时调用 `ui.set_appearance` 并写入设置。
 
 | 需求 | CPUI 0.3.0 接入点 | 应用负责的部分 |
 | --- | --- | --- |

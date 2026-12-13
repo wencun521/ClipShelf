@@ -18,7 +18,7 @@ use std::thread;
 use cpui::{Options, Shortcut};
 use cpui_desktop::{Acquired, GlobalShortcuts, SingleInstance};
 
-use app::{APP_ID, DEFAULT_SHORTCUT, HistoryApp, Setup};
+use app::{APPEARANCE_SETTING, APP_ID, DEFAULT_SHORTCUT, HistoryApp, Setup};
 use event::AppEvent;
 use infrastructure::database::{self, Reply};
 use session::{Session, print_item};
@@ -102,6 +102,14 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
             .map(|e| e.to_string());
     }
 
+    let appearance = app::appearance_from_setting(
+        session
+            .setting(APPEARANCE_SETTING)
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
+
     let app = HistoryApp::new(Setup {
         session,
         events,
@@ -109,10 +117,12 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
         shortcuts,
         shortcut,
         shortcut_error,
+        appearance,
     });
 
     let options = Options::new("剪贴板历史")
         .decorations(false)
+        .appearance(appearance)
         .size(460, 640)
         .min_size(460, 440)
         .centered()
