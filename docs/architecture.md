@@ -1,8 +1,8 @@
 # 技术架构设计
 
-- 文档版本：v0.3
-- 更新日期：2026-12-12
-- 状态：阶段 2 完成，按本方案实现桌面原型，当前差异见第 16 节
+- 文档版本：v0.4
+- 更新日期：2026-12-13
+- 状态：阶段 3 进行中，当前差异见第 16 节
 - 对应需求：[requirements.md](requirements.md)
 - 界面细节：[ui-design.md](ui-design.md)
 
@@ -91,7 +91,8 @@ src/
 │   ├── database.rs         # 存储线程、连接、事务和迁移
 │   └── windows/
 │       ├── mod.rs
-│       └── clipboard.rs    # 系统通知与文本读写
+│       ├── clipboard.rs    # 系统通知与文本读写
+│       └── paste.rs        # 目标窗口、延迟校验与 Ctrl+V
 └── ui/
     ├── mod.rs
     └── history.rs          # 单列历史窗口、筛选、分页、详情 sheet、清空确认
@@ -164,6 +165,17 @@ CPUI 的剪贴板能力主要面向应用内复制粘贴，不能替代全局历
 - 内容去重作为最后防线，确保即使通知配对失败也不会新增重复记录。
 - 首版内部写回不增加复制次数、不更新最后复制时间，复制次数只反映外部复制事件；理由见 [ADR 0002](decisions/0002-write-back-and-counting.md)。
 - 该机制是原型验证重点，不能仅依赖固定时间窗口忽略事件。
+
+### 7.4 双击粘贴
+
+双击记录正文触发 `Action::Paste`。它与普通复制共用 `Session::write_back`，只有双击才创建 [PendingPaste](../src/infrastructure/windows/paste.rs)。`Enter` 和复制按钮只写回剪贴板，详情仍由行内按钮或 `Ctrl+Enter` 打开。
+
+1. [HistoryApp](../src/app.rs) 在呼出面板前记录前台窗口、焦点控件、进程和线程。面板获得焦点，以便直接搜索和使用方向键。
+2. 双击写回成功后，检查目标仍有效，必要时请求 Windows 恢复原窗口，再请求 CPUI 隐藏面板。无法建立粘贴请求时保留面板并显示原因。
+3. `App::update` 确认面板隐藏后开始计时，至少等待 50 毫秒。后台线程只负责延迟唤醒。再次呼出面板会取消待处理请求，请求从创建起满 500 毫秒即超时。
+4. 发送前复核原窗口和焦点、修饰键及剪贴板。序列号变化时先比较原文，检查期间再次变化则取消。校验通过后只调用一次 `SendInput`，依次按下 Ctrl、按下 V、释放 V、释放 Ctrl。
+
+参考 EcoPaste 的 [隐藏与延迟](https://github.com/ayangweb/EcoPaste/blob/5139d30b0f4c1309356a9b308c05092f1038bc9b/src-tauri/src/commands/clipboard.rs#L422-L441) 和 [Windows 按键实现](https://github.com/ayangweb/EcoPaste/blob/5139d30b0f4c1309356a9b308c05092f1038bc9b/src-tauri/src/keystroke/windows.rs)。本项目保留 CPUI 搜索框自动聚焦，通过恢复原窗口处理焦点。没有按控件类型分流到 `WM_PASTE`，也不会自动重发。系统接受按键后，仍需检查目标输入框中的实际文字。
 
 ## 8. 事件流
 
@@ -365,7 +377,7 @@ CREATE TABLE settings (
 | 敏感文本落盘 | 明确提示、暂停和删除能力、不记录正文日志 |
 | 框架能力或 bug 阻塞项目 | 保持领域与存储可独立测试，必要时只替换 UI 层 |
 
-## 16. 当前实现状态（2026-12-12）
+## 16. 当前实现状态（2026-12-13）
 
 已经落地、与本文设计一致的部分：
 
@@ -378,6 +390,7 @@ CREATE TABLE settings (
 - 托盘（打开 / 暂停 / 退出）、`Ctrl+Shift+V` 全局快捷键、单实例转发、关闭到托盘。
 - 剪贴板事件经 channel + Waker 唤醒界面；窗口隐藏时仍持续记录；每次呼出刷新相对时间和最新记录。
 - 写回抑制使用序列号 + 内容哈希，一次性生效；复制后隐藏窗口并关闭详情。
+- 双击记录尝试粘贴到原输入位置。时序见第 7.4 节，实测范围见 [T21](mvp-plan.md)。
 - UI 性能按 CPUI 建议处理：行快照与详情统计只在数据变化时生成，详情正文借用不克隆，sheet 只在触发时打开，列表使用记录 ID 作为 `row_key`，每帧文字使用 `format_args!`。动画流畅度以 release 构建评估。
 
 与设计有出入、需要后续处理的部分：
