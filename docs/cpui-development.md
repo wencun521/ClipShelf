@@ -44,7 +44,7 @@ if confirmed {
 2. 保留 `.row_key(|index| rows[index].id)`。置顶、搜索和新记录都会改变下标。键盘导航使用下标，复制、置顶、删除使用记录 ID。若要刷新后仍选中同一条记录，另存 ID 并在新列表中重新定位，行键不会自动维护应用的 `selected`。
 3. 当前行高为 66，预览最多两行。改字号、间距或按钮大小时，同时验证窄窗口和高缩放。键盘移动后通过 `ui.scroll_to_row` 跟随选中行。
 4. 通过 `RowView::from_item` 缓存预览。打开详情时才计算字符数、行数和时间，绘制时借用正文。短计数可用 `format_args!`。避免在绘制循环里反复扫描或克隆全文。
-5. 详情用 [sheet](https://cpui.io/zh-cn/components/sheet/)，清空用确认框。弹层打开时，暂停底层列表的方向键、Enter 和 Esc 处理。新增设置弹层时也要更新这个判断，并测试遮罩、Esc 和按钮三种关闭路径。
+5. 详情用 [sheet](https://cpui.io/zh-cn/components/sheet/)，清空用确认框。弹层打开时，暂停底层列表的方向键、Enter 和 Esc 处理。设置页是独立页面而非弹层，进入后不再绘制历史列表；新增其他设置分类时使用 `sidebar_item` 扩展左侧导航。
 
 **待回归的边界**：列表的 Esc 处理已移到非空判断外，搜索无结果时应单独验证。双击触发 `Action::Paste`，普通复制触发 `Action::Copy`，写回失败均保留窗口。双击额外通过 [paste.rs](../src/infrastructure/windows/paste.rs) 检查原窗口、焦点及剪贴板序列号。发送按键成功不代表目标已接收文本。复制次数遵循[写回与计数决策](decisions/0002-write-back-and-counting.md)。
 
@@ -70,7 +70,7 @@ if confirmed {
 
 ## 4. 后续建议：设置与主题
 
-当前跟随系统外观，全局快捷键固定为 `mod-shift-v`。以下是设置功能的接入建议，尚未实现。
+当前跟随系统外观。设置页是独立页面：左侧 `sidebar_item` 分类导航，右侧为对应设置区。全局快捷键已支持录制与持久化（`settings.shortcut`，默认 `mod-shift-v`）：录制时先注销旧快捷键，从 `ui.input().shortcuts` 读取组合键，注册成功才保存；取消或离开设置页恢复旧快捷键。其余设置项尚未实现。
 
 | 需求 | CPUI 0.3.0 接入点 | 应用负责的部分 |
 | --- | --- | --- |

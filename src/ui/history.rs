@@ -450,46 +450,63 @@ impl HistoryApp {
                     ui.open_dialog("clear");
                 }
                 if ui
-                    .button("最小化")
-                    .icon(IconName::Minus)
+                    .button("设置")
+                    .icon(IconName::Settings)
                     .icon_only()
+                    .small()
                     .ghost()
-                    .aria_label("最小化")
-                    .tooltip("最小化")
+                    .aria_label("设置")
+                    .tooltip("设置")
                     .clicked()
                 {
-                    ui.minimize_window();
+                    self.request_settings();
                 }
-                let maximized = ui.window_maximized();
-                let (label, icon) = if maximized {
-                    ("还原", IconName::WindowRestore)
-                } else {
-                    ("最大化", IconName::WindowMaximize)
-                };
-                if ui
-                    .button(label)
-                    .icon(icon)
-                    .icon_only()
-                    .ghost()
-                    .aria_label(label)
-                    .tooltip(label)
-                    .maximize_button()
-                    .clicked()
-                {
-                    ui.set_window_maximized(!maximized);
-                }
-                if ui
-                    .button("关闭到托盘")
-                    .icon(IconName::Close)
-                    .icon_only()
-                    .ghost()
-                    .aria_label("关闭到托盘")
-                    .tooltip("关闭到托盘")
-                    .clicked()
-                {
-                    self.hide_to_tray();
-                }
+                self.window_controls(ui);
             });
+    }
+
+    /// 最小化、最大化/还原和关闭到托盘，历史页与设置页共用。
+    pub(crate) fn window_controls(&mut self, ui: &mut Ui<'_>) {
+        if ui
+            .button("最小化")
+            .icon(IconName::Minus)
+            .icon_only()
+            .ghost()
+            .aria_label("最小化")
+            .tooltip("最小化")
+            .clicked()
+        {
+            ui.minimize_window();
+        }
+        let maximized = ui.window_maximized();
+        let (label, icon) = if maximized {
+            ("还原", IconName::WindowRestore)
+        } else {
+            ("最大化", IconName::WindowMaximize)
+        };
+        if ui
+            .button(label)
+            .icon(icon)
+            .icon_only()
+            .ghost()
+            .aria_label(label)
+            .tooltip(label)
+            .maximize_button()
+            .clicked()
+        {
+            ui.set_window_maximized(!maximized);
+        }
+        if ui
+            .button("关闭到托盘")
+            .icon(IconName::Close)
+            .icon_only()
+            .ghost()
+            .aria_label("关闭到托盘")
+            .tooltip("关闭到托盘")
+            .clicked()
+        {
+            self.hide_to_tray();
+        }
     }
 
     fn footer(&mut self, ui: &mut Ui<'_>) {

@@ -54,6 +54,15 @@ pub enum Command {
     Counts {
         reply: Sender<Reply>,
     },
+    Setting {
+        key: String,
+        reply: Sender<Reply>,
+    },
+    SetSetting {
+        key: String,
+        value: String,
+        reply: Sender<Reply>,
+    },
     Shutdown,
 }
 
@@ -76,6 +85,7 @@ pub enum Reply {
         total: i64,
         pinned: i64,
     },
+    Setting(Option<String>),
     Error(String),
 }
 
@@ -137,6 +147,15 @@ pub fn run(conn: Connection, rx: Receiver<Command>) {
             }
             Command::Counts { reply } => {
                 respond(reply, counts(&conn).map(|(total, pinned)| Reply::Counts { total, pinned }));
+            }
+            Command::Setting { key, reply } => {
+                respond(reply, get_setting(&conn, &key).map(Reply::Setting));
+            }
+            Command::SetSetting { key, value, reply } => {
+                respond(
+                    reply,
+                    set_setting(&conn, &key, &value).map(|()| Reply::Done { affected: 1 }),
+                );
             }
             Command::Shutdown => break,
         }
@@ -421,6 +440,26 @@ fn counts(conn: &Connection) -> Result<(i64, i64), String> {
     .map_err(to_msg)
 }
 
+fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(to_msg)
+}
+
+fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map(|_| ())
+    .map_err(to_msg)
+}
+
 /// 只读查询，供自检在重开数据库后验证持久化。
 pub fn load(conn: &Connection, id: i64) -> rusqlite::Result<Option<HistoryItem>> {
     conn.query_row(
@@ -535,5 +574,21 @@ mod tests {
         };
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].content, "100% done");
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let conn = memory_db();
+        assert_eq!(get_setting(&conn, "shortcut").unwrap(), None);
+        set_setting(&conn, "shortcut", "mod-shift-c").unwrap();
+        assert_eq!(
+            get_setting(&conn, "shortcut").unwrap().as_deref(),
+            Some("mod-shift-c")
+        );
+        set_setting(&conn, "shortcut", "mod-alt-x").unwrap();
+        assert_eq!(
+            get_setting(&conn, "shortcut").unwrap().as_deref(),
+            Some("mod-alt-x")
+        );
     }
 }

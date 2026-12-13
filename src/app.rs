@@ -4,7 +4,8 @@ use std::sync::mpsc::Receiver;
 
 use cpui::{App, AppControl, Bitmap, Shortcut, Ui, Waker, Window};
 use cpui_desktop::{
-    Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
+    Error as ShortcutError, Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray,
+    TrayEvent, TrayItem, TrayMenu,
 };
 
 use crate::domain::HistoryItem;
@@ -16,11 +17,23 @@ use crate::session::{Session, fmt_relative_time};
 
 pub const APP_ID: &str = "com.local.clipboard-history";
 
+/// 设置表里保存快捷键的键名，值与 `Shortcut::to_text` 一致。
+const SHORTCUT_SETTING: &str = "shortcut";
+pub(crate) const DEFAULT_SHORTCUT: &str = "mod-shift-v";
+const SHORTCUT_DESCRIPTION: &str = "唤出剪贴板历史";
+
 /// 历史列表的筛选条件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Filter {
     All,
     Pinned,
+}
+
+/// 设置页左侧导航的分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    Shortcut,
+    About,
 }
 
 const PAGE_SIZE: u32 = 50;
@@ -66,6 +79,12 @@ pub struct HistoryApp {
     instance: SingleInstance,
     shortcuts: GlobalShortcuts,
     pub(crate) shortcut: Shortcut,
+    shortcut_registered: bool,
+    pub(crate) capturing_shortcut: bool,
+    capture_restore: bool,
+    pub(crate) settings_open: bool,
+    pub(crate) settings_section: SettingsSection,
+    pub(crate) shortcut_status: String,
     tray: Option<Tray>,
     waker: Option<Waker>,
     pub(crate) query: String,
@@ -105,12 +124,19 @@ impl HistoryApp {
             Some(err) => format!("全局快捷键注册失败：{err}"),
             None => "监听中".to_string(),
         };
+        let shortcut_registered = setup.shortcut_error.is_none();
         Self {
             session: setup.session,
             events: setup.events,
             instance: setup.instance,
             shortcuts: setup.shortcuts,
             shortcut: setup.shortcut,
+            shortcut_registered,
+            capturing_shortcut: false,
+            capture_restore: false,
+            settings_open: false,
+            settings_section: SettingsSection::Shortcut,
+            shortcut_status: String::new(),
             tray: None,
             waker: None,
             query: String::new(),
@@ -285,6 +311,7 @@ impl HistoryApp {
                 TrayItem::new("pause", if self.paused { "恢复记录" } else { "暂停记录" })
                     .checked(self.paused),
             )
+            .item(TrayItem::new("settings", "设置…"))
             .separator()
             .item(TrayItem::new("quit", "退出"))
     }
@@ -313,6 +340,7 @@ impl HistoryApp {
         if app.is_window_visible(Window::MAIN) {
             self.detail_open = false;
             self.detail_item = None;
+            self.cancel_capture();
             app.hide_window(Window::MAIN);
         } else {
             self.show_window(app);
@@ -325,11 +353,130 @@ impl HistoryApp {
             waker.wake();
         }
     }
+
+    pub(crate) fn request_settings(&mut self) {
+        self.detail_open = false;
+        self.detail_item = None;
+        self.settings_open = true;
+        self.shortcut_status.clear();
+    }
+
+    /// 录制阶段先取消全局注册，避免新组合键被旧快捷键抢先处理。
+    pub(crate) fn begin_capture(&mut self) {
+        if self.capturing_shortcut {
+            return;
+        }
+        self.capture_restore = self.shortcut_registered;
+        if self.shortcut_registered {
+            self.shortcuts.unregister(self.shortcut);
+            self.shortcut_registered = false;
+        }
+        self.capturing_shortcut = true;
+        self.shortcut_status = "请按下新的组合键，Esc 取消。".into();
+    }
+
+    /// 退出录制并恢复原快捷键；已在录制中修改成功时不再恢复。
+    pub(crate) fn cancel_capture(&mut self) {
+        if !self.capturing_shortcut {
+            return;
+        }
+        self.capturing_shortcut = false;
+        self.shortcut_status.clear();
+        let restore = std::mem::take(&mut self.capture_restore);
+        if restore {
+            match self.shortcuts.register(self.shortcut, SHORTCUT_DESCRIPTION) {
+                Ok(()) => self.shortcut_registered = true,
+                Err(err) => {
+                    self.shortcut_registered = false;
+                    self.shortcut_status = format!("原快捷键恢复失败：{err}");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_shortcut(&mut self, shortcut: Shortcut) {
+        match self.shortcuts.register(shortcut, SHORTCUT_DESCRIPTION) {
+            Ok(()) => {
+                self.shortcut = shortcut;
+                self.shortcut_registered = true;
+                self.capturing_shortcut = false;
+                self.capture_restore = false;
+                self.shortcut_status = format!("已设为 {shortcut}，立即生效。");
+                self.persist_shortcut();
+            }
+            Err(err) => {
+                self.shortcut_status =
+                    format!("{}，请换一个组合键。", describe_shortcut_error(shortcut, &err));
+            }
+        }
+    }
+
+    /// 在不改变设置的前提下注册新快捷键，失败时恢复原来的注册。
+    fn swap_shortcut(&mut self, shortcut: Shortcut) -> Result<(), ShortcutError> {
+        let previous = self.shortcut;
+        let was_registered = self.shortcut_registered;
+        if was_registered {
+            self.shortcuts.unregister(previous);
+        }
+        match self.shortcuts.register(shortcut, SHORTCUT_DESCRIPTION) {
+            Ok(()) => {
+                self.shortcut = shortcut;
+                self.shortcut_registered = true;
+                Ok(())
+            }
+            Err(err) => {
+                if was_registered {
+                    let _ = self.shortcuts.register(previous, SHORTCUT_DESCRIPTION);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn persist_shortcut(&mut self) {
+        let Some(text) = self.shortcut.to_text() else {
+            self.shortcut_status = "快捷键已生效，但无法保存，重启后将恢复默认。".into();
+            return;
+        };
+        if let Err(err) = self.session.set_setting(SHORTCUT_SETTING, &text) {
+            self.shortcut_status = format!("快捷键已生效，但保存失败：{err}");
+        }
+    }
+
+    pub(crate) fn reset_shortcut(&mut self) {
+        let Some(default) = Shortcut::parse(DEFAULT_SHORTCUT) else {
+            return;
+        };
+        if self.capturing_shortcut {
+            self.cancel_capture();
+        }
+        if default == self.shortcut && self.shortcut_registered {
+            self.shortcut_status = "已经是默认快捷键。".into();
+            return;
+        }
+        match self.swap_shortcut(default) {
+            Ok(()) => {
+                self.shortcut_status = format!("已恢复默认：{default}");
+                self.persist_shortcut();
+            }
+            Err(err) => self.shortcut_status = describe_shortcut_error(default, &err),
+        }
+    }
+
+    pub(crate) fn close_settings(&mut self) {
+        self.cancel_capture();
+        self.settings_open = false;
+        self.shortcut_status.clear();
+    }
 }
 
 impl App for HistoryApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.history(ui);
+        if self.settings_open {
+            self.settings_page(ui);
+        } else {
+            self.history(ui);
+        }
     }
 
     /// 关闭按钮收进托盘，不结束进程；真正退出由托盘菜单发起。
@@ -382,6 +529,10 @@ impl App for HistoryApp {
                     TrayEvent::Clicked => self.show_window(app),
                     TrayEvent::Menu(id) if id == "quit" => quit = true,
                     TrayEvent::Menu(id) if id == "pause" => self.toggle_pause(),
+                    TrayEvent::Menu(id) if id == "settings" => {
+                        self.request_settings();
+                        self.show_window(app);
+                    }
                     TrayEvent::Menu(id) if id == "open" => self.show_window(app),
                     TrayEvent::Menu(_) => self.show_window(app),
                     _ => {}
@@ -456,6 +607,7 @@ impl App for HistoryApp {
             self.hide_requested = false;
             self.detail_open = false;
             self.detail_item = None;
+            self.cancel_capture();
             app.hide_window(Window::MAIN);
         }
     }
@@ -492,6 +644,15 @@ fn icon() -> Bitmap {
 
 fn mix(base: u8, target: u8, t: f64) -> u8 {
     (f64::from(base) + (f64::from(target) - f64::from(base)) * t.clamp(0.0, 1.0)) as u8
+}
+
+fn describe_shortcut_error(shortcut: Shortcut, err: &ShortcutError) -> String {
+    match err {
+        ShortcutError::Taken => format!("{shortcut} 已被其他程序占用"),
+        ShortcutError::Unsupported => format!("系统不支持 {shortcut}"),
+        ShortcutError::Unavailable(reason) => format!("快捷键不可用：{reason}"),
+        _ => format!("注册 {shortcut} 失败：{err}"),
+    }
 }
 
 /// 圆角矩形的覆盖率，边缘一像素抗锯齿。

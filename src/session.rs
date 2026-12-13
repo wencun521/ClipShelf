@@ -108,6 +108,29 @@ impl Session {
         }
     }
 
+    pub fn setting(&self, key: &str) -> Result<Option<String>, String> {
+        match self.call(|reply| Command::Setting {
+            key: key.to_string(),
+            reply,
+        })? {
+            Reply::Setting(value) => Ok(value),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        match self.call(|reply| Command::SetSetting {
+            key: key.to_string(),
+            value: value.to_string(),
+            reply,
+        })? {
+            Reply::Done { .. } => Ok(()),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
     pub fn clear(&self, include_pinned: bool) -> Result<usize, String> {
         match self.call(|reply| Command::Clear {
             include_pinned,

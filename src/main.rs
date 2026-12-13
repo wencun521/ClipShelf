@@ -18,7 +18,7 @@ use std::thread;
 use cpui::{Options, Shortcut};
 use cpui_desktop::{Acquired, GlobalShortcuts, SingleInstance};
 
-use app::{APP_ID, HistoryApp, Setup};
+use app::{APP_ID, DEFAULT_SHORTCUT, HistoryApp, Setup};
 use event::AppEvent;
 use infrastructure::database::{self, Reply};
 use session::{Session, print_item};
@@ -82,11 +82,25 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
     let (session, events, _) = prepare()?;
 
     let shortcuts = GlobalShortcuts::new(APP_ID).map_err(|e| format!("全局快捷键不可用：{e}"))?;
-    let shortcut = Shortcut::parse("mod-shift-v").expect("合法快捷键");
-    let shortcut_error = shortcuts
+    let default_shortcut = Shortcut::parse(DEFAULT_SHORTCUT).expect("合法快捷键");
+    let mut shortcut = session
+        .setting("shortcut")
+        .ok()
+        .flatten()
+        .and_then(|text| Shortcut::parse(&text))
+        .unwrap_or(default_shortcut);
+    let mut shortcut_error = shortcuts
         .register(shortcut, "唤出剪贴板历史")
         .err()
         .map(|e| e.to_string());
+    // 保存的快捷键被占用时退回默认值，保证仍有全局入口。
+    if shortcut_error.is_some() && shortcut != default_shortcut {
+        shortcut = default_shortcut;
+        shortcut_error = shortcuts
+            .register(shortcut, "唤出剪贴板历史")
+            .err()
+            .map(|e| e.to_string());
+    }
 
     let app = HistoryApp::new(Setup {
         session,
