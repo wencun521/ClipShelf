@@ -12,6 +12,7 @@ ClipShelf 常驻系统托盘，自动记录复制过的文本。按下 `Ctrl + S
 | 界面 | CPUI 0.3，CPU 渲染，无 GPU 依赖 |
 | 存储 | 本地 SQLite（WAL），保存位置可迁移 |
 | 网络 | 不使用 |
+| 许可 | MIT |
 
 ## 功能
 
@@ -117,3 +118,7 @@ cargo run --locked --release
 - [CPUI](https://cpui.io/zh-cn/) 与 [cpui-desktop](https://github.com/DEEIX-AI/cpui)：CPU 渲染的 Rust 原生界面、托盘与快捷键。
 - [Winc](https://github.com/DEEIX-AI/Winc)：标题栏、启动与主题的交互参考。
 - [rusqlite](https://github.com/rusqlite/rusqlite)、[chrono](https://github.com/chronotope/chrono)、[sha2](https://github.com/RustCrypto/hashes) 与 [tauri-winres](https://github.com/tauri-apps/winres)。
+
+## 许可证
+
+本项目使用 [MIT License](LICENSE)。
