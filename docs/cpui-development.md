@@ -52,6 +52,8 @@ if confirmed {
 
 ## 3. 后台消息与桌面生命周期
 
+Windows 自绘标题栏优先验证 `Options::decorations(false)`。CPUI 0.3.0 的 `integrated_title_bar(true)` 仅在 macOS 扩展内容。窗口控制、启动模式和回归要求见 [Winc 界面调研](winc-ui-notes.md)。
+
 当前 GUI 在 `run_gui` 中先获取单实例，再启动存储和监听线程。应用持有单实例、快捷键和托盘对象，`wire_sources` 连接唤醒器，托盘创建后单独绑定。窗口隐藏时仍由 `App::update` 消费消息。关闭主窗口走隐藏路径，托盘退出走 `app.quit()`。详见[桌面集成](https://cpui.io/zh-cn/guides/desktop/)。
 
 新增后台来源时遵循以下顺序。
