@@ -50,6 +50,7 @@ cargo test                # 领域规则、SQLite、粘贴目标校验与按键�
 | [CPUI 开发指南](docs/cpui-development.md) | 界面更新、列表与弹层、桌面事件、设置开发和回归测试 |
 | [MVP 计划](docs/mvp-plan.md) | 技术验证、实施阶段、测试清单和待确认事项 |
 | [界面设计](docs/ui-design.md) | 单列命令面板的结构、交互、状态和 CPUI 组件映射 |
+| [界面美化与性能验证方案](docs/ui-performance-plan.md) | 候选视觉规范、Release 性能预算、基线与回归方法 |
 | [Winc 界面调研与推进顺序](docs/winc-ui-notes.md) | Windows 启动、标题栏、主题和历史面板的取舍与验收 |
 | [ADR 0001：技术栈](docs/decisions/0001-technology-stack.md) | 选择 Rust、CPUI 和 SQLite 的原因、备选方案及风险 |
 | [ADR 0002：写回与计数](docs/decisions/0002-write-back-and-counting.md) | 写回剪贴板的循环抑制，以及复制次数为何不计内部写回 |
@@ -69,7 +70,7 @@ cargo test                # 领域规则、SQLite、粘贴目标校验与按键�
 按 [MVP 计划](docs/mvp-plan.md) 继续推进阶段 3：
 
 1. 补测标题栏拖动、边角缩放、阴影及跨版本表现。
-2. 统一视觉规则，调整历史面板并回归交互。
+2. 采集 Release 性能基线，再统一视觉规则、调整历史面板并对比性能和交互。
 3. 完成设置持久化、快捷键、容量、开机启动、首次隐私提示和主题偏好。
 
 具体步骤见 [Winc 界面调研](docs/winc-ui-notes.md)。每次改动先验证，再更新相关文档，最后提交。
