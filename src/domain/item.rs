@@ -43,6 +43,7 @@ pub struct HistoryItem {
     pub last_copied_at: i64,
     pub copy_count: i64,
     pub is_pinned: bool,
+    pub is_favorite: bool,
 }
 
 impl HistoryItem {
@@ -120,6 +121,7 @@ mod tests {
             last_copied_at: 0,
             copy_count: 1,
             is_pinned: false,
+            is_favorite: false,
         }
     }
 
@@ -137,6 +139,7 @@ mod tests {
             last_copied_at: 0,
             copy_count: 1,
             is_pinned: false,
+            is_favorite: false,
         };
         assert_eq!(item.preview(40), "第一行 第二行");
         item.content = "abcdef".into();

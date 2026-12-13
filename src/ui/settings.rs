@@ -169,7 +169,7 @@ impl HistoryApp {
                         }
                         SettingsSection::Capacity => {
                             ui.text("容量").text_size(18).font_semibold();
-                            ui.text("超过上限时优先清理最旧的非置顶记录，置顶记录不参与清理。")
+                            ui.text("超过上限时优先清理最旧的非置顶、非收藏记录，置顶和收藏记录不参与清理。")
                                 .muted()
                                 .text_sm();
 
@@ -196,7 +196,7 @@ impl HistoryApp {
                             ui.row().w_fill().items_center().gap(6).children(|ui| {
                                 ui.text("当前记录").font_semibold();
                                 ui.spacer();
-                                ui.text(format_args!("{} 条 · 置顶 {}", stats.0, stats.1))
+                                ui.text(format_args!("{} 条 · 置顶 {}", stats.total, stats.pinned))
                                     .muted()
                                     .text_sm();
                             });
@@ -262,7 +262,7 @@ impl HistoryApp {
                                     ui.open_dialog("clear");
                                 }
                                 ui.spacer();
-                                ui.text(format_args!("当前 {} 条 · 置顶 {}", stats.0, stats.1))
+                                ui.text(format_args!("当前 {} 条 · 置顶 {}", stats.total, stats.pinned))
                                     .muted()
                                     .text_sm();
                             });

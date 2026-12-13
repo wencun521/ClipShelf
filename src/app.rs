@@ -11,7 +11,7 @@ use cpui_desktop::{
 
 use crate::domain::{HistoryItem, ItemKind};
 use crate::event::AppEvent;
-use crate::infrastructure::database::{self, Reply};
+use crate::infrastructure::database::{self, Reply, Scope, Stats};
 use crate::infrastructure::windows::autostart;
 use crate::infrastructure::windows::clipboard;
 use crate::infrastructure::windows::paste::{PendingPaste, Target};
@@ -43,7 +43,22 @@ const TRAY_MENU_SIZE: (f32, f32) = (216.0, 158.0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Filter {
     All,
+    Images,
+    Files,
+    Favorites,
     Pinned,
+}
+
+impl Filter {
+    fn scope(self) -> Scope {
+        match self {
+            Self::All => Scope::All,
+            Self::Images => Scope::Images,
+            Self::Files => Scope::Files,
+            Self::Favorites => Scope::Favorites,
+            Self::Pinned => Scope::Pinned,
+        }
+    }
 }
 
 /// 设置页左侧导航的分类。
@@ -66,6 +81,7 @@ pub(crate) struct RowView {
     pub(crate) icon: (cpui::IconName, Option<cpui::Color>),
     pub(crate) meta: String,
     pub(crate) pinned: bool,
+    pub(crate) favorite: bool,
     /// 图片记录的缩略图，构建行时解码一次。
     pub(crate) thumbnail: Option<Bitmap>,
 }
@@ -95,6 +111,7 @@ impl RowView {
             preview,
             meta,
             pinned: item.is_pinned,
+            favorite: item.is_favorite,
             thumbnail: item
                 .thumbnail
                 .as_deref()
@@ -108,6 +125,7 @@ pub(crate) enum Action {
     Copy(i64),
     Paste(i64),
     Pin(i64, bool),
+    Favorite(i64, bool),
     Delete(i64),
     Clear,
 }
@@ -148,7 +166,7 @@ pub struct HistoryApp {
     pub(crate) items: Vec<HistoryItem>,
     pub(crate) rows: Vec<RowView>,
     pub(crate) total: i64,
-    pub(crate) stats: (i64, i64),
+    pub(crate) stats: Stats,
     pub(crate) filter: Filter,
     pub(crate) selected: usize,
     pub(crate) status: String,
@@ -224,7 +242,7 @@ impl HistoryApp {
             items: Vec::new(),
             rows: Vec::new(),
             total: 0,
-            stats: (0, 0),
+            stats: Stats::default(),
             filter: Filter::All,
             selected: 0,
             status,
@@ -246,11 +264,12 @@ impl HistoryApp {
 
     /// 从存储线程重新取第一页记录；查询为空时按时间倒序。
     pub fn refresh(&mut self) {
-        let pinned_only = self.filter == Filter::Pinned;
+        let scope = self.filter.scope();
         let reply = if self.query.trim().is_empty() {
-            self.session.list(0, PAGE_SIZE, pinned_only)
+            self.session.list(0, PAGE_SIZE, scope)
         } else {
-            self.session.search(self.query.trim(), 0, PAGE_SIZE, pinned_only)
+            self.session
+                .search(self.query.trim(), 0, PAGE_SIZE, scope)
         };
         match reply {
             Ok((items, total)) => {
@@ -276,12 +295,12 @@ impl HistoryApp {
             return;
         }
         let offset = self.items.len() as u32;
-        let pinned_only = self.filter == Filter::Pinned;
+        let scope = self.filter.scope();
         let reply = if self.query.trim().is_empty() {
-            self.session.list(offset, PAGE_SIZE, pinned_only)
+            self.session.list(offset, PAGE_SIZE, scope)
         } else {
             self.session
-                .search(self.query.trim(), offset, PAGE_SIZE, pinned_only)
+                .search(self.query.trim(), offset, PAGE_SIZE, scope)
         };
         match reply {
             Ok((items, total)) => {
@@ -358,6 +377,21 @@ impl HistoryApp {
                 match self.session.set_pinned(id, pinned) {
                     Ok(_) => {
                         self.status = if pinned { "已置顶" } else { "已取消置顶" }.to_string();
+                        self.detail_open = false;
+                        self.refresh();
+                    }
+                    Err(err) => self.status = err,
+                }
+            }
+            Action::Favorite(id, favorite) => {
+                match self.session.set_favorite(id, favorite) {
+                    Ok(_) => {
+                        self.status = if favorite {
+                            "已收藏"
+                        } else {
+                            "已取消收藏"
+                        }
+                        .to_string();
                         self.detail_open = false;
                         self.refresh();
                     }

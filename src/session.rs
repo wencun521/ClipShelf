@@ -11,7 +11,7 @@ use crate::domain::service::{
     FILES_DOMAIN, IMAGE_DOMAIN, bytes_hash, content_hash, files_content,
 };
 use crate::domain::{ClipboardCapture, HistoryItem, ItemKind};
-use crate::infrastructure::database::{Command, ImagePayload, NewItem, Reply};
+use crate::infrastructure::database::{Command, ImagePayload, NewItem, Reply, Scope, Stats};
 use crate::infrastructure::image;
 
 /// 应用自己写回剪贴板后，记录预期的序列号和内容哈希，用于抑制内部通知。
@@ -89,12 +89,12 @@ impl Session {
         &self,
         offset: u32,
         limit: u32,
-        pinned_only: bool,
+        scope: Scope,
     ) -> Result<(Vec<HistoryItem>, i64), String> {
         match self.call(|reply| Command::List {
             offset,
             limit,
-            pinned_only,
+            scope,
             reply,
         })? {
             Reply::Items { items, total } => Ok((items, total)),
@@ -108,13 +108,13 @@ impl Session {
         query: &str,
         offset: u32,
         limit: u32,
-        pinned_only: bool,
+        scope: Scope,
     ) -> Result<(Vec<HistoryItem>, i64), String> {
         match self.call(|reply| Command::Search {
             query: query.to_string(),
             offset,
             limit,
-            pinned_only,
+            scope,
             reply,
         })? {
             Reply::Items { items, total } => Ok((items, total)),
@@ -123,10 +123,10 @@ impl Session {
         }
     }
 
-    /// 全部记录数，以及其中置顶的记录数。
-    pub fn counts(&self) -> Result<(i64, i64), String> {
+    /// 各类记录的条数，用于筛选标签上的计数。
+    pub fn counts(&self) -> Result<Stats, String> {
         match self.call(|reply| Command::Counts { reply })? {
-            Reply::Counts { total, pinned } => Ok((total, pinned)),
+            Reply::Counts(stats) => Ok(stats),
             Reply::Error(err) => Err(err),
             _ => Err("意外的存储回复".into()),
         }
@@ -134,6 +134,18 @@ impl Session {
 
     pub fn set_pinned(&self, id: i64, pinned: bool) -> Result<usize, String> {
         match self.call(|reply| Command::SetPinned { id, pinned, reply })? {
+            Reply::Done { affected } => Ok(affected),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<usize, String> {
+        match self.call(|reply| Command::SetFavorite {
+            id,
+            favorite,
+            reply,
+        })? {
             Reply::Done { affected } => Ok(affected),
             Reply::Error(err) => Err(err),
             _ => Err("意外的存储回复".into()),
@@ -258,7 +270,7 @@ impl Session {
             "quit" | "exit" | "q" | "退出" => return Ok(true),
             "list" | "ls" => {
                 let limit = parse_limit(rest.first().copied()).unwrap_or(50);
-                match self.list(0, limit, false) {
+                match self.list(0, limit, Scope::All) {
                     Ok((items, total)) => {
                         print_items(&items);
                         println!("（共 {total} 条）");
@@ -271,7 +283,7 @@ impl Session {
                 if query.is_empty() {
                     println!("用法：search <关键词>");
                 } else {
-                    match self.search(&query, 0, 50, false) {
+                    match self.search(&query, 0, 50, Scope::All) {
                         Ok((items, total)) => {
                             print_items(&items);
                             println!("（匹配 {total} 条）");

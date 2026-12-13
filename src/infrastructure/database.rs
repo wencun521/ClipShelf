@@ -35,6 +35,39 @@ pub enum NewItem {
     Image(ImagePayload),
 }
 
+/// 历史列表的筛选范围，`All` 不附加条件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Images,
+    Files,
+    Favorites,
+    Pinned,
+}
+
+impl Scope {
+    /// 列表和搜索共用的 WHERE 片段；`All` 返回空串。
+    fn where_clause(self) -> String {
+        match self {
+            Self::All => String::new(),
+            Self::Images => format!("kind = {}", ItemKind::Image.code()),
+            Self::Files => format!("kind = {}", ItemKind::Files.code()),
+            Self::Favorites => "is_favorite = 1".to_string(),
+            Self::Pinned => "is_pinned = 1".to_string(),
+        }
+    }
+}
+
+/// 各筛选范围对应的记录条数，用于标签上的计数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub total: i64,
+    pub pinned: i64,
+    pub images: i64,
+    pub files: i64,
+    pub favorites: i64,
+}
+
 pub enum Command {
     Upsert {
         item: NewItem,
@@ -43,14 +76,14 @@ pub enum Command {
     List {
         offset: u32,
         limit: u32,
-        pinned_only: bool,
+        scope: Scope,
         reply: Sender<Reply>,
     },
     Search {
         query: String,
         offset: u32,
         limit: u32,
-        pinned_only: bool,
+        scope: Scope,
         reply: Sender<Reply>,
     },
     Get {
@@ -60,6 +93,11 @@ pub enum Command {
     SetPinned {
         id: i64,
         pinned: bool,
+        reply: Sender<Reply>,
+    },
+    SetFavorite {
+        id: i64,
+        favorite: bool,
         reply: Sender<Reply>,
     },
     Delete {
@@ -111,10 +149,7 @@ pub enum Reply {
         affected: usize,
     },
     Count(i64),
-    Counts {
-        total: i64,
-        pinned: i64,
-    },
+    Counts(Stats),
     Setting(Option<String>),
     Error(String),
 }
@@ -150,19 +185,19 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
             Command::List {
                 offset,
                 limit,
-                pinned_only,
+                scope,
                 reply,
             } => {
-                respond(reply, list(db!(), offset, limit, pinned_only));
+                respond(reply, list(db!(), offset, limit, scope));
             }
             Command::Search {
                 query,
                 offset,
                 limit,
-                pinned_only,
+                scope,
                 reply,
             } => {
-                respond(reply, search(db!(), &query, offset, limit, pinned_only));
+                respond(reply, search(db!(), &query, offset, limit, scope));
             }
             Command::Get { id, reply } => {
                 respond(reply, get(db!(), id).map(Reply::Item));
@@ -171,6 +206,16 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                 respond(
                     reply,
                     set_pinned(db!(), id, pinned).map(|affected| Reply::Done { affected }),
+                );
+            }
+            Command::SetFavorite {
+                id,
+                favorite,
+                reply,
+            } => {
+                respond(
+                    reply,
+                    set_favorite(db!(), id, favorite).map(|affected| Reply::Done { affected }),
                 );
             }
             Command::Delete { id, reply } => {
@@ -198,7 +243,7 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                 respond(reply, count(db!()).map(Reply::Count));
             }
             Command::Counts { reply } => {
-                respond(reply, counts(db!()).map(|(total, pinned)| Reply::Counts { total, pinned }));
+                respond(reply, counts(db!()).map(Reply::Counts));
             }
             Command::Setting { key, reply } => {
                 respond(reply, get_setting(db!(), &key).map(Reply::Setting));
@@ -339,7 +384,8 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                  created_at      INTEGER NOT NULL,
                  last_copied_at  INTEGER NOT NULL,
                  copy_count      INTEGER NOT NULL DEFAULT 1 CHECK (copy_count >= 1),
-                 is_pinned       INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1))
+                 is_pinned       INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+                 is_favorite     INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1))
              );
              CREATE INDEX IF NOT EXISTS idx_history_items_last_copied
                  ON history_items(is_pinned, last_copied_at DESC);
@@ -348,7 +394,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                  value TEXT NOT NULL
              );
              INSERT OR IGNORE INTO settings(key, value) VALUES ('capacity', '1000');
-             PRAGMA user_version = 2;
+             PRAGMA user_version = 3;
              COMMIT;",
         )?;
     } else if version < 2 {
@@ -360,7 +406,15 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              ALTER TABLE history_items ADD COLUMN thumb_png BLOB;
              ALTER TABLE history_items ADD COLUMN image_width INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE history_items ADD COLUMN image_height INTEGER NOT NULL DEFAULT 0;
-             PRAGMA user_version = 2;
+             ALTER TABLE history_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1));
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
+    } else if version < 3 {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE history_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1));
+             PRAGMA user_version = 3;
              COMMIT;",
         )?;
     }
@@ -404,6 +458,7 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
         last_copied_at: row.get("last_copied_at")?,
         copy_count: row.get("copy_count")?,
         is_pinned: row.get::<_, i64>("is_pinned")? != 0,
+        is_favorite: row.get::<_, i64>("is_favorite")? != 0,
     })
 }
 
@@ -416,8 +471,8 @@ fn row_to_full_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
 
 /// 列表查询不带原图，避免把大块 BLOB 读进内存。
 const COLUMNS: &str =
-    "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned";
-const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, image_png";
+    "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite";
+const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, image_png";
 
 fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
     let (kind, content, hash, image) = match item {
@@ -513,7 +568,7 @@ fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
     })
 }
 
-/// 只清理最旧的非置顶记录；置顶永不参与清理。
+/// 只清理最旧的非置顶、非收藏记录；置顶和收藏永不参与清理。
 fn trim(conn: &Connection) -> Result<usize, String> {
     let capacity: i64 = conn
         .query_row(
@@ -529,9 +584,11 @@ fn trim(conn: &Connection) -> Result<usize, String> {
     conn.execute(
         "DELETE FROM history_items
           WHERE is_pinned = 0
+            AND is_favorite = 0
             AND id NOT IN (
                 SELECT id FROM history_items
                  WHERE is_pinned = 0
+                   AND is_favorite = 0
                  ORDER BY last_copied_at DESC, id DESC
                  LIMIT ?1
             )",
@@ -540,16 +597,16 @@ fn trim(conn: &Connection) -> Result<usize, String> {
     .map_err(to_msg)
 }
 
-fn list(
-    conn: &Connection,
-    offset: u32,
-    limit: u32,
-    pinned_only: bool,
-) -> Result<Reply, String> {
-    let filter = if pinned_only { "WHERE is_pinned = 1" } else { "" };
+fn list(conn: &Connection, offset: u32, limit: u32, scope: Scope) -> Result<Reply, String> {
+    let filter = scope.where_clause();
+    let where_sql = if filter.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {filter}")
+    };
     let total: i64 = conn
         .query_row(
-            &format!("SELECT COUNT(*) FROM history_items {filter}"),
+            &format!("SELECT COUNT(*) FROM history_items {where_sql}"),
             [],
             |row| row.get(0),
         )
@@ -557,7 +614,7 @@ fn list(
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {COLUMNS} FROM history_items
-              {filter}
+              {where_sql}
               ORDER BY is_pinned DESC, last_copied_at DESC, id DESC
               LIMIT ?1 OFFSET ?2"
         ))
@@ -590,13 +647,14 @@ fn search(
     query: &str,
     offset: u32,
     limit: u32,
-    pinned_only: bool,
+    scope: Scope,
 ) -> Result<Reply, String> {
     let pattern = like_pattern(query);
-    let filter = if pinned_only {
-        "AND is_pinned = 1"
+    let filter = scope.where_clause();
+    let filter = if filter.is_empty() {
+        String::new()
     } else {
-        ""
+        format!("AND {filter}")
     };
     let total: i64 = conn
         .query_row(
@@ -643,6 +701,14 @@ fn set_pinned(conn: &Connection, id: i64, pinned: bool) -> Result<usize, String>
     .map_err(to_msg)
 }
 
+fn set_favorite(conn: &Connection, id: i64, favorite: bool) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE history_items SET is_favorite = ?1 WHERE id = ?2",
+        params![i64::from(favorite), id],
+    )
+    .map_err(to_msg)
+}
+
 fn delete(conn: &Connection, id: i64) -> Result<usize, String> {
     conn.execute("DELETE FROM history_items WHERE id = ?1", params![id])
         .map_err(to_msg)
@@ -662,11 +728,24 @@ fn count(conn: &Connection) -> Result<i64, String> {
         .map_err(to_msg)
 }
 
-fn counts(conn: &Connection) -> Result<(i64, i64), String> {
+fn counts(conn: &Connection) -> Result<Stats, String> {
     conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(is_pinned), 0) FROM history_items",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        "SELECT COUNT(*),
+                COALESCE(SUM(is_pinned), 0),
+                COALESCE(SUM(kind = ?1), 0),
+                COALESCE(SUM(kind = ?2), 0),
+                COALESCE(SUM(is_favorite), 0)
+           FROM history_items",
+        params![ItemKind::Image.code(), ItemKind::Files.code()],
+        |row| {
+            Ok(Stats {
+                total: row.get(0)?,
+                pinned: row.get(1)?,
+                images: row.get(2)?,
+                files: row.get(3)?,
+                favorites: row.get(4)?,
+            })
+        },
     )
     .map_err(to_msg)
 }
@@ -793,13 +872,22 @@ mod tests {
         )
         .unwrap();
 
-        let Reply::Items { items, .. } = list(&conn, 0, 10, false).unwrap() else {
+        let Reply::Items { items, .. } = list(&conn, 0, 10, Scope::All).unwrap() else {
             panic!("unexpected reply");
         };
         assert_eq!(items[0].kind, ItemKind::Files);
         assert_eq!(items[0].preview(40), "照片.jpg");
         assert_eq!(items[0].thumbnail.as_deref(), Some(png.as_slice()));
         assert!(items[0].image.is_none());
+
+        let Reply::Items { total, .. } = list(&conn, 0, 10, Scope::Files).unwrap() else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(total, 1);
+        let Reply::Items { total, .. } = list(&conn, 0, 10, Scope::Images).unwrap() else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(total, 0);
 
         let full = get(&conn, items[0].id).unwrap().unwrap();
         assert_eq!(full.image.as_deref(), Some(png.as_slice()));
@@ -827,7 +915,7 @@ mod tests {
         assert_eq!(item.kind, ItemKind::Image);
         assert_eq!(item.preview(40), "图片 1 × 1");
 
-        let Reply::Items { items, .. } = list(&conn, 0, 10, false).unwrap() else {
+        let Reply::Items { items, .. } = list(&conn, 0, 10, Scope::All).unwrap() else {
             panic!("unexpected reply");
         };
         // 列表只带缩略图，不带原图。
@@ -881,10 +969,11 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let item = get(&conn, 1).unwrap().unwrap();
         assert_eq!(item.kind, ItemKind::Text);
         assert_eq!(item.content, "旧记录");
+        assert!(!item.is_favorite);
         assert!(item.thumbnail.is_none());
         assert!(item.image.is_none());
     }
@@ -897,14 +986,14 @@ mod tests {
         for value in ["a", "b", "c", "d"] {
             upsert(&mut conn, text(value)).unwrap();
         }
-        let Reply::Items { items: hits, .. } = search(&conn, "d", 0, 10, false).unwrap() else {
+        let Reply::Items { items: hits, .. } = search(&conn, "d", 0, 10, Scope::All).unwrap() else {
             panic!("unexpected reply");
         };
         let pinned_id = hits[0].id;
         set_pinned(&conn, pinned_id, true).unwrap();
         upsert(&mut conn, text("e")).unwrap();
 
-        let Reply::Items { items, .. } = list(&conn, 0, 10, false).unwrap() else {
+        let Reply::Items { items, .. } = list(&conn, 0, 10, Scope::All).unwrap() else {
             panic!("unexpected reply");
         };
         let contents: Vec<_> = items.iter().map(|i| i.content.as_str()).collect();
@@ -920,24 +1009,41 @@ mod tests {
             upsert(&mut conn, text(value)).unwrap();
         }
 
-        let Reply::Items { items, total } = list(&conn, 1, 1, false).unwrap() else {
+        let Reply::Items { items, total } = list(&conn, 1, 1, Scope::All).unwrap() else {
             panic!("unexpected reply");
         };
         assert_eq!(total, 3);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content, "b");
 
-        let Reply::Items { items: hits, .. } = search(&conn, "b", 0, 10, false).unwrap() else {
+        let Reply::Items { items: hits, .. } = search(&conn, "b", 0, 10, Scope::All).unwrap() else {
             panic!("unexpected reply");
         };
         set_pinned(&conn, hits[0].id, true).unwrap();
+        set_favorite(&conn, hits[0].id, true).unwrap();
 
-        let Reply::Items { items, total } = list(&conn, 0, 10, true).unwrap() else {
+        let Reply::Items { items, total } = list(&conn, 0, 10, Scope::Pinned).unwrap() else {
             panic!("unexpected reply");
         };
         assert_eq!(total, 1);
         assert_eq!(items[0].content, "b");
-        assert_eq!(counts(&conn).unwrap(), (3, 1));
+
+        let Reply::Items { items, total } = list(&conn, 0, 10, Scope::Favorites).unwrap() else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(total, 1);
+        assert_eq!(items[0].content, "b");
+
+        assert_eq!(
+            counts(&conn).unwrap(),
+            Stats {
+                total: 3,
+                pinned: 1,
+                images: 0,
+                files: 0,
+                favorites: 1,
+            }
+        );
     }
 
     #[test]
@@ -945,7 +1051,7 @@ mod tests {
         let mut conn = memory_db();
         upsert(&mut conn, text("100% done")).unwrap();
         upsert(&mut conn, text("100x done")).unwrap();
-        let Reply::Items { items: hits, .. } = search(&conn, "%", 0, 10, false).unwrap() else {
+        let Reply::Items { items: hits, .. } = search(&conn, "%", 0, 10, Scope::All).unwrap() else {
             panic!("unexpected reply");
         };
         assert_eq!(hits.len(), 1);

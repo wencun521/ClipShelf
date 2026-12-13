@@ -62,8 +62,11 @@ impl HistoryApp {
                     ui.tabs(
                         &mut filter,
                         &[
-                            (Filter::All, format_args!("全部  {}", stats.0)),
-                            (Filter::Pinned, format_args!("置顶  {}", stats.1)),
+                            (Filter::All, format_args!("全部  {}", stats.total)),
+                            (Filter::Images, format_args!("图片 {}", stats.images)),
+                            (Filter::Files, format_args!("文件 {}", stats.files)),
+                            (Filter::Favorites, format_args!("收藏 {}", stats.favorites)),
+                            (Filter::Pinned, format_args!("置顶 {}", stats.pinned)),
                         ],
                     )
                     .line()
@@ -118,6 +121,12 @@ impl HistoryApp {
         if self.items.is_empty() {
             let (title, description) = if !self.query.trim().is_empty() {
                 ("没有匹配的记录", "换个关键词试试，或清空搜索查看全部。")
+            } else if self.filter == Filter::Images {
+                ("还没有图片", "复制一张图片，它会自动出现在这里。")
+            } else if self.filter == Filter::Files {
+                ("还没有文件记录", "在资源管理器里复制文件或文件夹试试。")
+            } else if self.filter == Filter::Favorites {
+                ("还没有收藏", "在列表里点星标，常用内容会集中到这里。")
             } else if self.filter == Filter::Pinned {
                 ("还没有置顶记录", "在列表里点置顶，重要内容会固定在最上面。")
             } else {
@@ -213,8 +222,13 @@ impl HistoryApp {
                                 });
 
                             // 固定宽度，悬停时操作出现也不会让预览文字跳动。
-                            ui.row().w(118).items_center().gap(2).children(|ui| {
+                            ui.row().w(142).items_center().gap(2).children(|ui| {
                                 ui.spacer();
+                                if row.favorite && !show_actions {
+                                    ui.icon(IconName::Star)
+                                        .size(16)
+                                        .text_color(theme.warning);
+                                }
                                 if row.pinned && !show_actions {
                                     ui.icon(IconName::Pin).size(17).text_color(theme.accent);
                                 }
@@ -242,6 +256,27 @@ impl HistoryApp {
                                         .clicked()
                                     {
                                         action = Some(Action::Copy(row.id));
+                                    }
+                                    let favorite = ui
+                                        .button("收藏")
+                                        .icon(IconName::Star)
+                                        .icon_only()
+                                        .small();
+                                    let favorite = if row.favorite {
+                                        favorite.primary()
+                                    } else {
+                                        favorite.ghost()
+                                    };
+                                    if favorite
+                                        .aria_label(if row.favorite {
+                                            "取消收藏"
+                                        } else {
+                                            "收藏"
+                                        })
+                                        .tooltip(if row.favorite { "取消收藏" } else { "收藏" })
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Favorite(row.id, !row.favorite));
                                     }
                                     let pin =
                                         ui.button("置顶").icon(IconName::Pin).icon_only().small();
@@ -316,6 +351,11 @@ impl HistoryApp {
                 "取消置顶"
             } else {
                 "置顶"
+            };
+            let favorite_label = if item.is_favorite {
+                "取消收藏"
+            } else {
+                "收藏"
             };
             let detail_time = self.detail_time.as_str();
             let chars = self.detail_chars;
@@ -407,6 +447,14 @@ impl HistoryApp {
                         }
                         if ui.button(pin_label).icon(IconName::Pin).outline().clicked() {
                             sheet_action = Some(Action::Pin(item.id, !item.is_pinned));
+                        }
+                        if ui
+                            .button(favorite_label)
+                            .icon(IconName::Star)
+                            .outline()
+                            .clicked()
+                        {
+                            sheet_action = Some(Action::Favorite(item.id, !item.is_favorite));
                         }
                         ui.spacer();
                         if ui.button("删除").icon(IconName::Trash).ghost().clicked() {

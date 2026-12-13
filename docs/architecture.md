@@ -222,8 +222,9 @@ CPUI 的剪贴板能力主要面向应用内复制粘贴，不能替代全局历
 ### 8.2 列表、筛选与搜索
 
 ```text
-首次显示 / 呼出窗口 / 输入搜索词 / 切换全部或置顶
-  → 应用生成带 offset、limit、pinned_only 的查询命令
+首次显示 / 呼出窗口 / 输入搜索词 / 切换筛选标签
+  → 应用把当前筛选映射为查询范围（全部 / 图片 / 文件 / 收藏 / 置顶）
+  → 生成带 offset、limit、scope 的查询命令
   → 存储线程执行参数化查询，并统计当前条件下的总数
   → 返回一页记录、总数和全局计数
   → 应用重建行快照，UI 只渲染当前页
@@ -274,7 +275,8 @@ CREATE TABLE history_items (
     created_at      INTEGER NOT NULL,
     last_copied_at  INTEGER NOT NULL,
     copy_count      INTEGER NOT NULL DEFAULT 1 CHECK (copy_count >= 1),
-    is_pinned       INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1))
+    is_pinned       INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+    is_favorite     INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1))
 );
 
 CREATE INDEX idx_history_items_last_copied
@@ -291,7 +293,7 @@ CREATE TABLE settings (
 
 时间使用 UTC 的 Unix 时间戳存储，显示时转换为本地时间。`content_hash` 按类型计算 SHA-256：文本对 UTF-8 字节、文件记录对 CRLF 连接的路径串、图片对 PNG 字节，并带 `files:` / `image:` 前缀，旧文本记录保持无前缀以兼容升级。
 
-数据库用 `PRAGMA user_version` 管理迁移：版本 1 只有文本列，版本 2 增加 `kind`、图片 BLOB 与尺寸列；升级时只执行 `ALTER TABLE`，旧记录按文本处理，不删除原库。
+数据库用 `PRAGMA user_version` 管理迁移：版本 1 只有文本列，版本 2 增加 `kind`、图片 BLOB 与尺寸列，版本 3 增加 `is_favorite`；升级时只执行 `ALTER TABLE`，旧记录按文本或未收藏处理，不删除原库。
 
 ### 9.3 写入事务
 
@@ -303,7 +305,7 @@ CREATE TABLE settings (
 4. 提交事务。
 5. 提交成功后通知 UI。
 
-容量清理只选择非置顶记录，并按最后复制时间从旧到新删除。
+容量清理只选择非置顶、非收藏记录，并按最后复制时间从旧到新删除。
 
 ### 9.4 SQLite 配置
 
@@ -318,7 +320,7 @@ CREATE TABLE settings (
 
 - 所有用户输入通过绑定参数传入，禁止字符串拼接 SQL。
 - 列表和搜索都使用 `LIMIT/OFFSET` 分页，默认每页 50 条；查询同时返回满足条件的总数，供“共 N 条”和“加载更多”使用。
-- 置顶筛选通过 `pinned_only` 参数进入 SQL，不在 UI 层过滤已取回的页。
+- 筛选通过 `Scope` 参数进入 SQL：全部不附加条件，图片/文件按 `kind`，收藏按 `is_favorite = 1`，置顶按 `is_pinned = 1`；不在 UI 层过滤已取回的页。标签计数用一次聚合查询同时返回总数、置顶、图片、文件和收藏数量。
 - 搜索中的 `%`、`_` 等通配符需要转义，保证用户输入按字面匹配。
 - 当前页的每条记录带列表所需字段与缩略图，但不带原图 BLOB；打开详情时再按 id 读取原图，避免翻页搬运大块数据。
 - 若后续简单查询无法满足性能，再评估 FTS5，不在首版提前引入复杂索引。
@@ -380,7 +382,7 @@ CREATE TABLE settings (
 - 内容哈希与去重。
 - 复制次数和时间更新。
 - 置顶排序。
-- 容量清理与置顶保护。
+- 容量清理与置顶、收藏保护。
 - 设置解析和迁移。
 
 ### SQLite 集成测试
@@ -389,7 +391,7 @@ CREATE TABLE settings (
 - 事务提交与回滚。
 - upsert 与唯一约束。
 - 搜索转义。
-- 分页 offset / 总数，以及置顶筛选与计数。
+- 分页 offset / 总数，以及类型、收藏、置顶筛选与计数。
 - 清空时保留或包含置顶。
 - 老版本 schema 迁移和失败恢复。
 
@@ -422,9 +424,9 @@ CREATE TABLE settings (
 
 - Win32 `AddClipboardFormatListener` 监听，独立消息线程 + 隐藏 message-only 窗口。
 - 存储线程独占 SQLite 连接，WAL、事务、`PRAGMA user_version` 迁移。
-- 去重 upsert、置顶保护、容量清理、参数化 LIKE 搜索与通配符转义。
-- 列表与搜索支持 `LIMIT/OFFSET` 分页（每页 50 条）、置顶筛选、总数和置顶数查询。
-- CPUI 单列历史窗口：搜索、全部/置顶筛选、分页加载、两行预览、相对时间、行内详情/复制/置顶/删除、清空二次确认。
+- 去重 upsert、置顶与收藏保护、容量清理、参数化 LIKE 搜索与通配符转义。
+- 列表与搜索支持 `LIMIT/OFFSET` 分页（每页 50 条）、全部/图片/文件/收藏/置顶筛选、总数与分类计数查询。
+- CPUI 单列历史窗口：搜索、五个筛选标签、分页加载、两行预览、相对时间、行内详情/复制/收藏/置顶/删除、清空二次确认。
 - 详情使用 CPUI `sheet` 右侧面板：全文保留换行、可滚动选择，展示复制次数、相对时间、字符数和行数。
 - 托盘（打开 / 暂停 / 退出）、`Ctrl+Shift+V` 全局快捷键、单实例转发、关闭到托盘。
 - 剪贴板事件经 channel + Waker 唤醒界面；窗口隐藏时仍持续记录；每次呼出刷新相对时间和最新记录。
