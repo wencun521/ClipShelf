@@ -6,7 +6,7 @@ use crate::app::{Action, Filter, HistoryApp};
 use crate::domain::ItemKind;
 use crate::ui::item_menu::{self, MenuChoice, MenuTarget};
 
-const ROW_HEIGHT: f32 = 66.0;
+const ROW_HEIGHT: f32 = 82.0;
 
 impl HistoryApp {
     pub(crate) fn history(&mut self, ui: &mut Ui<'_>) {
@@ -172,14 +172,14 @@ impl HistoryApp {
                         theme.background
                     };
 
-                    ui.row().fill().px(6).py(1).children(|ui| {
+                    ui.row().fill().px(6).py(2).children(|ui| {
                         let mut container = ui
                             .row()
                             .fill()
                             .rounded(8)
                             .items_center()
-                            .pr(8)
-                            .gap(12)
+                            .pr(6)
+                            .gap(8)
                             .bg(background);
                         if !is_selected {
                             container = container.hover(|style| style.bg(theme.muted));
@@ -197,124 +197,164 @@ impl HistoryApp {
                                 .rounded(2)
                                 .bg(stripe)
                                 .children(|_| {});
-                            // 图片记录直接显示缩略图，其余记录显示类型图标。
-                            if let Some(bitmap) = &row.thumbnail {
-                                let (bitmap_w, bitmap_h) = bitmap.size();
-                                let height = 40.0;
-                                let width = (bitmap_w as f32 / bitmap_h.max(1) as f32 * height)
-                                    .clamp(24.0, 64.0);
-                                ui.image(bitmap).size(width, height).alt("图片缩略图");
-                            } else {
-                                let (icon, tint) = row.icon;
-                                // 让接近背景色的色值图标仍有可辨识的轮廓。
-                                let ink = tint.map_or(theme.foreground, |color| {
-                                    color.mix(theme.foreground, 0.32)
-                                });
-                                ui.icon(icon).size(20).text_color(ink);
-                            }
                             ui.column()
                                 .w_fill()
                                 .min_w(0)
-                                .gap(3)
+                                .h_fill()
+                                .py(4)
+                                .gap(2)
                                 .justify_center()
                                 .children(|ui| {
-                                    ui.text(&row.preview)
-                                        .text_size(15)
-                                        .line_height(19)
-                                        .line_clamp(2)
-                                        .w_fill();
-                                    ui.text(&row.meta).muted().text_size(12);
+                                    // 顶部：类型、大小、时间与操作。
+                                    // 固定高度，操作按钮出现/隐藏时不会把下方内容顶得上下跳。
+                                    ui.row()
+                                        .w_fill()
+                                        .h(theme.control_height_sm)
+                                        .items_center()
+                                        .gap(6)
+                                        .children(|ui| {
+                                        ui.text(&row.meta)
+                                            .muted()
+                                            .text_size(12)
+                                            .w_fill()
+                                            .truncate()
+                                            .tooltip(&row.meta);
+                                        // 固定宽度，悬停时操作出现也不会让元信息跳动。
+                                        ui.row().w(142).items_center().gap(2).children(|ui| {
+                                            ui.spacer();
+                                            if row.favorite && !show_actions {
+                                                ui.icon(IconName::Star)
+                                                    .size(16)
+                                                    .text_color(theme.warning);
+                                            }
+                                            if row.pinned && !show_actions {
+                                                ui.icon(IconName::Pin)
+                                                    .size(17)
+                                                    .text_color(theme.accent);
+                                            }
+                                            if show_actions {
+                                                if ui
+                                                    .button("详情")
+                                                    .icon(IconName::Eye)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label("详情")
+                                                    .tooltip("详情")
+                                                    .clicked()
+                                                {
+                                                    open_detail = Some(row.id);
+                                                }
+                                                if ui
+                                                    .button("复制")
+                                                    .icon(IconName::Copy)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label("复制")
+                                                    .tooltip("复制")
+                                                    .clicked()
+                                                {
+                                                    action = Some(Action::Copy(row.id));
+                                                }
+                                                let favorite = ui
+                                                    .button("收藏")
+                                                    .icon(IconName::Star)
+                                                    .icon_only()
+                                                    .small();
+                                                let favorite = if row.favorite {
+                                                    favorite.primary()
+                                                } else {
+                                                    favorite.ghost()
+                                                };
+                                                if favorite
+                                                    .aria_label(if row.favorite {
+                                                        "取消收藏"
+                                                    } else {
+                                                        "收藏"
+                                                    })
+                                                    .tooltip(if row.favorite {
+                                                        "取消收藏"
+                                                    } else {
+                                                        "收藏"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    action = Some(Action::Favorite(
+                                                        row.id,
+                                                        !row.favorite,
+                                                    ));
+                                                }
+                                                let pin = ui
+                                                    .button("置顶")
+                                                    .icon(IconName::Pin)
+                                                    .icon_only()
+                                                    .small();
+                                                let pin = if row.pinned {
+                                                    pin.primary()
+                                                } else {
+                                                    pin.ghost()
+                                                };
+                                                if pin
+                                                    .aria_label(if row.pinned {
+                                                        "取消置顶"
+                                                    } else {
+                                                        "置顶"
+                                                    })
+                                                    .tooltip(if row.pinned {
+                                                        "取消置顶"
+                                                    } else {
+                                                        "置顶"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    action = Some(Action::Pin(row.id, !row.pinned));
+                                                }
+                                                if ui
+                                                    .button("删除")
+                                                    .icon(IconName::Trash)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label("删除")
+                                                    .tooltip("删除")
+                                                    .clicked()
+                                                {
+                                                    action = Some(Action::Delete(row.id));
+                                                }
+                                            }
+                                        });
+                                    });
+                                    // 内容：缩略图/类型图标 + 预览。
+                                    ui.row().w_fill().items_center().gap(12).children(|ui| {
+                                        if let Some(bitmap) = &row.thumbnail {
+                                            let (bitmap_w, bitmap_h) = bitmap.size();
+                                            let height = 40.0;
+                                            let width = (bitmap_w as f32
+                                                / bitmap_h.max(1) as f32
+                                                * height)
+                                                .clamp(24.0, 64.0);
+                                            ui.image(bitmap)
+                                                .size(width, height)
+                                                .alt("图片缩略图");
+                                        } else if let Some(bitmap) = row.file_icon() {
+                                            // 文件/文件夹优先使用 Windows 真实图标。
+                                            ui.image(&bitmap).size(32, 32).alt("文件图标");
+                                        } else {
+                                            let (icon, tint) = row.icon;
+                                            // 让接近背景色的色值图标仍有可辨识的轮廓。
+                                            let ink = tint.map_or(theme.foreground, |color| {
+                                                color.mix(theme.foreground, 0.32)
+                                            });
+                                            ui.icon(icon).size(22).text_color(ink);
+                                        }
+                                        ui.text(&row.preview)
+                                            .text_size(15)
+                                            .line_height(19)
+                                            .line_clamp(2)
+                                            .w_fill();
+                                    });
                                 });
-
-                            // 固定宽度，悬停时操作出现也不会让预览文字跳动。
-                            ui.row().w(142).items_center().gap(2).children(|ui| {
-                                ui.spacer();
-                                if row.favorite && !show_actions {
-                                    ui.icon(IconName::Star)
-                                        .size(16)
-                                        .text_color(theme.warning);
-                                }
-                                if row.pinned && !show_actions {
-                                    ui.icon(IconName::Pin).size(17).text_color(theme.accent);
-                                }
-                                if show_actions {
-                                    if ui
-                                        .button("详情")
-                                        .icon(IconName::Eye)
-                                        .icon_only()
-                                        .small()
-                                        .ghost()
-                                        .aria_label("详情")
-                                        .tooltip("详情")
-                                        .clicked()
-                                    {
-                                        open_detail = Some(row.id);
-                                    }
-                                    if ui
-                                        .button("复制")
-                                        .icon(IconName::Copy)
-                                        .icon_only()
-                                        .small()
-                                        .ghost()
-                                        .aria_label("复制")
-                                        .tooltip("复制")
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Copy(row.id));
-                                    }
-                                    let favorite = ui
-                                        .button("收藏")
-                                        .icon(IconName::Star)
-                                        .icon_only()
-                                        .small();
-                                    let favorite = if row.favorite {
-                                        favorite.primary()
-                                    } else {
-                                        favorite.ghost()
-                                    };
-                                    if favorite
-                                        .aria_label(if row.favorite {
-                                            "取消收藏"
-                                        } else {
-                                            "收藏"
-                                        })
-                                        .tooltip(if row.favorite { "取消收藏" } else { "收藏" })
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Favorite(row.id, !row.favorite));
-                                    }
-                                    let pin =
-                                        ui.button("置顶").icon(IconName::Pin).icon_only().small();
-                                    let pin = if row.pinned {
-                                        pin.primary()
-                                    } else {
-                                        pin.ghost()
-                                    };
-                                    if pin
-                                        .aria_label(if row.pinned {
-                                            "取消置顶"
-                                        } else {
-                                            "置顶"
-                                        })
-                                        .tooltip(if row.pinned { "取消置顶" } else { "置顶" })
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Pin(row.id, !row.pinned));
-                                    }
-                                    if ui
-                                        .button("删除")
-                                        .icon(IconName::Trash)
-                                        .icon_only()
-                                        .small()
-                                        .ghost()
-                                        .aria_label("删除")
-                                        .tooltip("删除")
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Delete(row.id));
-                                    }
-                                }
-                            });
                         });
 
                         if row_response.hovered() {

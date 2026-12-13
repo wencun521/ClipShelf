@@ -303,6 +303,17 @@ Release 构建成功，`cargo test --locked --offline` 10 项通过，新增类�
 
 验证：`cargo check --locked --offline` 通过，`cargo test --locked --offline` 43 项通过；`cargo build --release --locked --offline` 成功。菜单外观与键盘交互仍需在 Release 实机上手工确认。
 
+## 3.12 列表元信息与系统图标（2026-12-13）
+
+列表行从「预览 + 底部时间」调整为「顶部元信息 + 下方图标与预览」，更接近 EcoPaste 的信息层级：
+
+- 顶部依次显示类型、大小和相对时间。文本类型细分为文本、路径、链接、邮箱、命令、代码和色值，并显示字符数；图片显示尺寸或 PNG 大小；文件显示项目数和总字节数。
+- 文件/文件夹优先读取 Windows Shell 真实图标，失败时按扩展名回退到 CPUI 的文件夹、代码、图片、压缩包、音频、视频、二进制或普通文件图标。图标按路径缓存，只在可见行首次绘制时读取。
+- 文件总大小在复制时统计并入库；`user_version` 3→4 增加 `byte_size` 列，旧文件记录没有值时在列表展示时按当前路径补算，显示仍为 0 B 时按真实 0 字节处理。
+- 行高从 66 调整为 82，操作按钮移到顶部右侧；顶部行固定 `control_height_sm` 高度、操作区固定宽度，悬停时只换背景和按钮，不改变元信息与正文位置。
+
+验证：`cargo check --locked --offline` 通过，`cargo test --locked --offline` 46 项通过，新增大小格式化和文件类型图标测试；`cargo build --release --locked --offline` 成功，并用 Release 截图确认文件图标、元信息行和图片缩略图没有重叠或裁切。鼠标移入/移出对比截图确认行内内容位置保持不变，只改变背景和操作按钮。
+
 ## 4. MVP 完成定义
 
 只有同时满足以下条件才称为 MVP 完成：

@@ -99,6 +99,7 @@ src/
 │       ├── autostart.rs    # 开机启动：当前用户 Run 键的读取与写入
 │       ├── clipboard.rs    # 系统通知、文本 / 文件列表 / 图片读写
 │       ├── paste.rs        # 目标窗口、延迟校验与 Ctrl+V
+│       ├── shell_icon.rs   # Windows Shell 文件/文件夹图标读取与缓存
 │       └── wic.rs          # Windows Imaging Component 解码图片文件
 └── ui/
     ├── mod.rs

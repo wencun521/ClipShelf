@@ -1,4 +1,6 @@
 //! 仅根据行预览选择 CPUI 图标，不解析或访问实际资源。
+use std::path::Path;
+
 use cpui::{Color, IconName};
 
 pub(crate) fn classify(preview: &str) -> (IconName, Option<Color>) {
@@ -45,6 +47,48 @@ pub(crate) fn classify(preview: &str) -> (IconName, Option<Color>) {
     (icon, None)
 }
 
+/// 文本记录的类型名称，与左侧图标保持同一套分类。
+pub(crate) fn label(preview: &str) -> &'static str {
+    match classify(preview).0 {
+        IconName::Palette => "色值",
+        IconName::Link => "链接",
+        IconName::Folder => "路径",
+        IconName::Mail => "邮箱",
+        IconName::Terminal => "命令",
+        IconName::Code => "代码",
+        _ => "文本",
+    }
+}
+
+/// Shell 图标不可用时的文件类型图标，按扩展名粗分。
+pub(crate) fn file_icon(path: &str) -> IconName {
+    let path = Path::new(path);
+    if path.is_dir() {
+        return IconName::Folder;
+    }
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tif" | "tiff"
+        | "heic" => IconName::FileImage,
+        "rs" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "py" | "go" | "java" | "c" | "cc" | "cpp"
+        | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "kt" | "kts" | "lua" | "sh" | "bash"
+        | "bat" | "ps1" => IconName::FileCode,
+        "json" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" => IconName::FileConfig,
+        "md" | "markdown" | "txt" | "log" | "csv" | "tsv" | "pdf" | "doc" | "docx" | "rtf" => {
+            IconName::FileText
+        }
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" => IconName::FileArchive,
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" => IconName::FileAudio,
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" => IconName::FileVideo,
+        "exe" | "dll" | "msi" | "bin" | "so" | "lib" => IconName::FileBinary,
+        _ => IconName::File,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,5 +108,27 @@ mod tests {
         ] {
             assert_eq!(classify(preview).0, icon);
         }
+    }
+
+    #[test]
+    fn labels_follow_the_same_classification() {
+        assert_eq!(label(r"F:\Projects"), "路径");
+        assert_eq!(label("https://example.com"), "链接");
+        assert_eq!(label("a@example.com"), "邮箱");
+        assert_eq!(label("cargo build"), "命令");
+        assert_eq!(label("fn main() {}"), "代码");
+        assert_eq!(label("#2563EB"), "色值");
+        assert_eq!(label("普通文本"), "文本");
+    }
+
+    #[test]
+    fn file_icons_cover_common_types() {
+        assert_eq!(file_icon(r"C:\资料\照片.jpg"), IconName::FileImage);
+        assert_eq!(file_icon(r"C:\code\main.rs"), IconName::FileCode);
+        assert_eq!(file_icon(r"C:\config\app.toml"), IconName::FileConfig);
+        assert_eq!(file_icon(r"C:\备份.zip"), IconName::FileArchive);
+        assert_eq!(file_icon(r"C:\setup.exe"), IconName::FileBinary);
+        assert_eq!(file_icon(r"C:\readme.md"), IconName::FileText);
+        assert_eq!(file_icon(r"C:\unknown.xyz"), IconName::File);
     }
 }

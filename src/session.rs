@@ -62,6 +62,7 @@ impl Session {
                 NewItem::Files {
                     paths: paths.clone(),
                     preview,
+                    byte_size: total_file_size(paths),
                 }
             }
             ClipboardCapture::Image(png) => {
@@ -383,6 +384,16 @@ fn read_stdin_line() -> Option<String> {
 
 fn parse_id(raw: Option<&str>) -> Option<i64> {
     raw?.trim_start_matches('#').parse().ok()
+}
+
+/// 文件记录的总字节数；目录本身按 0 计，不递归统计内容。
+fn total_file_size(paths: &[String]) -> u64 {
+    paths
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .sum()
 }
 
 fn parse_limit(raw: Option<&str>) -> Option<u32> {

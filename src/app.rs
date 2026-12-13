@@ -18,6 +18,7 @@ use crate::infrastructure::database::{self, Reply, Scope, Stats};
 use crate::infrastructure::windows::autostart;
 use crate::infrastructure::windows::clipboard;
 use crate::infrastructure::windows::paste::{PendingPaste, Target};
+use crate::infrastructure::windows::shell_icon;
 use crate::session::{Session, fmt_relative_time};
 
 pub const APP_ID: &str = "com.local.clipboard-history";
@@ -90,27 +91,44 @@ pub(crate) struct RowView {
     pub(crate) favorite: bool,
     /// 图片记录的缩略图，构建行时解码一次。
     pub(crate) thumbnail: Option<Bitmap>,
+    /// 文件记录的第一个路径，用于按需读取 Windows 文件图标。
+    file_path: Option<String>,
 }
 
 impl RowView {
     fn from_item(item: &HistoryItem) -> Self {
-        let preview = item.preview(240);
+        // 图片的尺寸已经放在顶部元信息里，正文不再重复。
+        let preview = if item.kind == ItemKind::Image {
+            "图片".to_string()
+        } else {
+            item.preview(240)
+        };
+        let file_paths = item.file_paths();
+        let file_path = file_paths.first().map(|path| (*path).to_string());
         let (icon, tint) = match item.kind {
             ItemKind::Image => (IconName::Image, None),
-            ItemKind::Files if item.file_count() > 1 => (IconName::Files, None),
-            ItemKind::Files => (IconName::Folder, None),
+            ItemKind::Files if file_paths.len() > 1 => (IconName::Files, None),
+            ItemKind::Files => (
+                crate::ui::content_icon::file_icon(file_path.as_deref().unwrap_or("")),
+                None,
+            ),
             ItemKind::Text => crate::ui::content_icon::classify(&preview),
         };
         let time = fmt_relative_time(item.last_copied_at);
-        let meta = match item.kind {
-            ItemKind::Files => format!(
-                "{} 个项目 · {} · {} 次复制",
-                item.file_count(),
-                time,
-                item.copy_count
-            ),
-            _ => format!("{} · {} 次复制", time, item.copy_count),
+        let kind_label = match item.kind {
+            ItemKind::Text => crate::ui::content_icon::label(&preview).to_string(),
+            ItemKind::Image => "图片".to_string(),
+            ItemKind::Files => format!("{} 个文件（夹）", file_paths.len()),
         };
+        let size_label = match item.kind {
+            ItemKind::Text => format!("{} 字符", item.content.chars().count()),
+            ItemKind::Image if item.byte_size > 0 => format_size(item.byte_size),
+            ItemKind::Image => format!("{} × {}", item.image_width, item.image_height),
+            // 旧记录没有入库大小，这里按当前路径补算一次，避免列表显示 0 B。
+            ItemKind::Files if item.byte_size == 0 => format_size(size_of_paths(&file_paths)),
+            ItemKind::Files => format_size(item.byte_size),
+        };
+        let meta = format!("{kind_label} · {size_label} · {time}");
         Self {
             id: item.id,
             kind: item.kind,
@@ -123,7 +141,13 @@ impl RowView {
                 .thumbnail
                 .as_deref()
                 .and_then(|png| Bitmap::from_png(png).ok()),
+            file_path,
         }
+    }
+
+    /// 按需读取 Windows 文件图标；同一路径会缓存，缩略图优先。
+    pub(crate) fn file_icon(&self) -> Option<Bitmap> {
+        shell_icon::for_path(Path::new(self.file_path.as_deref()?))
     }
 }
 
@@ -1114,6 +1138,33 @@ fn tray_menu_position(cursor_x: i32, cursor_y: i32) -> (f32, f32) {
     (x / scale, y / scale)
 }
 
+/// 旧文件记录补算总大小；目录本身按 0 计。
+fn size_of_paths(paths: &[&str]) -> u64 {
+    paths
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
+/// 把字节数格式化成列表里的短标签，二进制单位，保留两位小数。
+fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let bytes_f = bytes as f64;
+    if bytes_f < KB {
+        format!("{bytes} B")
+    } else if bytes_f < MB {
+        format!("{:.2} KB", bytes_f / KB)
+    } else if bytes_f < GB {
+        format!("{:.2} MB", bytes_f / MB)
+    } else {
+        format!("{:.2} GB", bytes_f / GB)
+    }
+}
+
 /// 另存为对话框里的默认文件名，带尺寸便于区分。
 fn image_file_name(item: &HistoryItem) -> String {
     format!(
@@ -1170,5 +1221,15 @@ mod tests {
         assert!(always_on_top_from_setting(Some("1")));
         assert!(!always_on_top_from_setting(Some("0")));
         assert!(!always_on_top_from_setting(None));
+    }
+
+    #[test]
+    fn sizes_use_binary_units() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1.00 KB");
+        assert_eq!(format_size(2_510), "2.45 KB");
+        assert_eq!(format_size(5 * 1024 * 1024), "5.00 MB");
+        assert_eq!(format_size(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 }

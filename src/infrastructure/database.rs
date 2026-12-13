@@ -31,6 +31,8 @@ pub enum NewItem {
         paths: Vec<String>,
         /// 文件里有图片时顺带保存的预览，用于列表缩略图与详情。
         preview: Option<ImagePayload>,
+        /// 路径对应文件的总字节数，目录按 0 计。
+        byte_size: u64,
     },
     Image(ImagePayload),
 }
@@ -368,7 +370,7 @@ fn to_msg(err: rusqlite::Error) -> String {
 }
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < 1 {
         conn.execute_batch(
             "BEGIN;
@@ -381,6 +383,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                  thumb_png       BLOB,
                  image_width     INTEGER NOT NULL DEFAULT 0,
                  image_height    INTEGER NOT NULL DEFAULT 0,
+                 byte_size       INTEGER NOT NULL DEFAULT 0,
                  created_at      INTEGER NOT NULL,
                  last_copied_at  INTEGER NOT NULL,
                  copy_count      INTEGER NOT NULL DEFAULT 1 CHECK (copy_count >= 1),
@@ -394,10 +397,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                  value TEXT NOT NULL
              );
              INSERT OR IGNORE INTO settings(key, value) VALUES ('capacity', '1000');
-             PRAGMA user_version = 3;
+             PRAGMA user_version = 4;
              COMMIT;",
         )?;
-    } else if version < 2 {
+        version = 4;
+    }
+    if version < 2 {
         // 旧库只存文本：补齐类型与图片列，旧记录按文本处理。
         conn.execute_batch(
             "BEGIN;
@@ -406,15 +411,26 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              ALTER TABLE history_items ADD COLUMN thumb_png BLOB;
              ALTER TABLE history_items ADD COLUMN image_width INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE history_items ADD COLUMN image_height INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE history_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1));
-             PRAGMA user_version = 3;
+             PRAGMA user_version = 2;
              COMMIT;",
         )?;
-    } else if version < 3 {
+        version = 2;
+    }
+    if version < 3 {
         conn.execute_batch(
             "BEGIN;
              ALTER TABLE history_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1));
              PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
+        version = 3;
+    }
+    if version < 4 {
+        // 文件大小用于列表展示；旧记录先记 0，重新复制后更新。
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE history_items ADD COLUMN byte_size INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 4;
              COMMIT;",
         )?;
     }
@@ -452,6 +468,7 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
         content: row.get("content")?,
         image_width: row.get::<_, i64>("image_width")?.max(0) as u32,
         image_height: row.get::<_, i64>("image_height")?.max(0) as u32,
+        byte_size: row.get::<_, i64>("byte_size")?.max(0) as u64,
         thumbnail: row.get("thumb_png")?,
         image: None,
         created_at: row.get("created_at")?,
@@ -471,31 +488,37 @@ fn row_to_full_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
 
 /// 列表查询不带原图，避免把大块 BLOB 读进内存。
 const COLUMNS: &str =
-    "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite";
-const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, image_png";
+    "id, kind, content, image_width, image_height, byte_size, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite";
+const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, byte_size, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, image_png";
 
 fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
-    let (kind, content, hash, image) = match item {
+    let (kind, content, hash, image, byte_size) = match item {
         NewItem::Text(text) => {
             if !is_recordable(&text) {
                 return Err("空文本不入库".into());
             }
             let hash = content_hash(&text);
-            (ItemKind::Text, text, hash, None)
+            let byte_size = text.len() as u64;
+            (ItemKind::Text, text, hash, None, byte_size)
         }
-        NewItem::Files { paths, preview } => {
+        NewItem::Files {
+            paths,
+            preview,
+            byte_size,
+        } => {
             if paths.is_empty() {
                 return Err("空文件列表不入库".into());
             }
             let content = files_content(&paths);
             let hash = bytes_hash(FILES_DOMAIN, content.as_bytes());
-            (ItemKind::Files, content, hash, preview)
+            (ItemKind::Files, content, hash, preview, byte_size)
         }
         NewItem::Image(payload) => {
             let hash = bytes_hash(IMAGE_DOMAIN, &payload.png);
+            let byte_size = payload.png.len() as u64;
             // 正文只用于检索（例如搜索「图片」），写回时使用原图。
             let content = format!("图片 {} × {}", payload.width, payload.height);
-            (ItemKind::Image, content, hash, Some(payload))
+            (ItemKind::Image, content, hash, Some(payload), byte_size)
         }
     };
     let timestamp = now();
@@ -514,9 +537,9 @@ fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
         Some(id) => {
             tx.execute(
                 "UPDATE history_items
-                    SET last_copied_at = ?1, copy_count = copy_count + 1
+                    SET last_copied_at = ?1, copy_count = copy_count + 1, byte_size = ?3
                   WHERE id = ?2",
-                params![timestamp, id],
+                params![timestamp, id, byte_size as i64],
             )
             .map_err(to_msg)?;
             (id, false)
@@ -534,8 +557,8 @@ fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
             tx.execute(
                 "INSERT INTO history_items
                     (kind, content, content_hash, image_png, thumb_png, image_width,
-                     image_height, created_at, last_copied_at, copy_count, is_pinned)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 1, 0)",
+                     image_height, byte_size, created_at, last_copied_at, copy_count, is_pinned)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, 0)",
                 params![
                     kind.code(),
                     content,
@@ -544,6 +567,7 @@ fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
                     thumbnail,
                     width,
                     height,
+                    byte_size as i64,
                     timestamp
                 ],
             )
@@ -837,6 +861,7 @@ mod tests {
             NewItem::Files {
                 paths: paths.clone(),
                 preview: None,
+                byte_size: 0,
             },
         )
         .unwrap()
@@ -862,6 +887,7 @@ mod tests {
             &mut conn,
             NewItem::Files {
                 paths: vec![r"C:\图片\照片.jpg".to_string()],
+                byte_size: 0,
                 preview: Some(ImagePayload {
                     png: png.clone(),
                     thumbnail: png.clone(),
@@ -969,10 +995,11 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let item = get(&conn, 1).unwrap().unwrap();
         assert_eq!(item.kind, ItemKind::Text);
         assert_eq!(item.content, "旧记录");
+        assert_eq!(item.byte_size, 0);
         assert!(!item.is_favorite);
         assert!(item.thumbnail.is_none());
         assert!(item.image.is_none());

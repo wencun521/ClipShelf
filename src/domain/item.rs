@@ -35,6 +35,8 @@ pub struct HistoryItem {
     pub content: String,
     pub image_width: u32,
     pub image_height: u32,
+    /// 内容大小：文件记录是路径对应文件的总字节数，图片是 PNG 字节数，文本是 UTF-8 字节数。
+    pub byte_size: u64,
     /// 列表用的缩略图 PNG。列表查询只取这一列，避免把原图读进内存。
     pub thumbnail: Option<Vec<u8>>,
     /// 原图 PNG，只在打开详情（`Command::Get`）时加载。
@@ -115,6 +117,7 @@ mod tests {
             content: content.into(),
             image_width: 0,
             image_height: 0,
+            byte_size: 0,
             thumbnail: None,
             image: None,
             created_at: 0,
@@ -133,6 +136,7 @@ mod tests {
             content: "第一行\r\n第二行".into(),
             image_width: 0,
             image_height: 0,
+            byte_size: 0,
             thumbnail: None,
             image: None,
             created_at: 0,
