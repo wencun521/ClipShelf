@@ -48,6 +48,9 @@ pub enum Command {
         include_pinned: bool,
         reply: Sender<Reply>,
     },
+    Trim {
+        reply: Sender<Reply>,
+    },
     Count {
         reply: Sender<Reply>,
     },
@@ -140,6 +143,12 @@ pub fn run(conn: Connection, rx: Receiver<Command>) {
                 respond(
                     reply,
                     clear(&conn, include_pinned).map(|affected| Reply::Done { affected }),
+                );
+            }
+            Command::Trim { reply } => {
+                respond(
+                    reply,
+                    trim(&conn).map(|affected| Reply::Done { affected }),
                 );
             }
             Command::Count { reply } => {

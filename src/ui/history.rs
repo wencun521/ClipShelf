@@ -365,6 +365,37 @@ impl HistoryApp {
             self.perform(Action::Clear, ui);
         }
 
+        // 首次启动的隐私提示：确认或关闭后写入标记，之后不再出现。
+        if self.privacy_pending {
+            let ack = ui.dialog("privacy").title("开始使用前").children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.text("本机会完整保存你复制的文本，包括密码、验证码和令牌。")
+                        .font_semibold();
+                    ui.text("数据库未加密，只存在这台电脑上，既不上传也不写入日志。")
+                        .muted()
+                        .text_sm();
+                    ui.text("复制敏感内容前，先用托盘菜单或标题栏的暂停按钮停止记录；随时可以删除单条或清空历史。")
+                        .muted()
+                        .text_sm();
+                    ui.row().w_fill().children(|ui| {
+                        ui.spacer();
+                        ui.button("我知道了").primary().clicked()
+                    })
+                })
+            });
+            match ack {
+                Some(true) => {
+                    ui.close_dialog("privacy");
+                    self.acknowledge_privacy();
+                }
+                Some(false) => {}
+                None => ui.open_dialog("privacy"),
+            }
+            if self.privacy_pending && ui.dialog_dismissed("privacy") {
+                self.acknowledge_privacy();
+            }
+        }
+
         if let Some(action) = action {
             self.perform(action, ui);
         }

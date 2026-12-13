@@ -2,7 +2,7 @@
 
 use cpui::{IconName, Key, KeyCode, Shortcut, Ui};
 
-use crate::app::{HistoryApp, SettingsSection};
+use crate::app::{CAPACITY_MAX, CAPACITY_MIN, HistoryApp, SettingsSection};
 
 impl HistoryApp {
     /// 录制中先于其它控件读取按键：Esc 取消录制，而不是返回历史页。
@@ -52,7 +52,13 @@ impl HistoryApp {
         let shortcut = self.shortcut.to_string();
         let status = self.shortcut_status.clone();
         let mut section = self.settings_section;
+        let mut capacity = self.capacity;
+        let capacity_status = self.capacity_status.clone();
+        let mut autostart = self.autostart;
+        let autostart_status = self.autostart_status.clone();
+        let stats = self.stats;
         let (mut begin, mut cancel, mut reset) = (false, false, false);
+        let (mut save_capacity, mut toggle_autostart) = (false, false);
 
         ui.row().w_fill().fill().children(|ui| {
             ui.column()
@@ -67,6 +73,10 @@ impl HistoryApp {
                         ui.sidebar_label("设置");
                         ui.sidebar_item(&mut section, SettingsSection::Shortcut, "快捷键")
                             .icon(IconName::Keyboard);
+                        ui.sidebar_item(&mut section, SettingsSection::Capacity, "容量")
+                            .icon(IconName::Database);
+                        ui.sidebar_item(&mut section, SettingsSection::Startup, "启动")
+                            .icon(IconName::Power);
                         ui.sidebar_item(&mut section, SettingsSection::About, "关于")
                             .icon(IconName::Info);
                     });
@@ -143,6 +153,69 @@ impl HistoryApp {
                                 ui.text("默认 Ctrl+Shift+V").muted().text_sm();
                             });
                         }
+                        SettingsSection::Capacity => {
+                            ui.text("容量").text_size(18).font_semibold();
+                            ui.text("超过上限时优先清理最旧的非置顶记录，置顶记录不参与清理。")
+                                .muted()
+                                .text_sm();
+
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.row().w(150).children(|ui| {
+                                    ui.number_input(&mut capacity, CAPACITY_MIN..=CAPACITY_MAX)
+                                        .step(100);
+                                });
+                                ui.text("条").muted().text_sm();
+                                ui.spacer();
+                                if ui.button("保存").small().primary().clicked() {
+                                    save_capacity = true;
+                                }
+                            });
+
+                            if !capacity_status.is_empty() {
+                                ui.text(&capacity_status)
+                                    .text_sm()
+                                    .text_color(theme.accent);
+                            }
+
+                            ui.separator();
+
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.text("当前记录").font_semibold();
+                                ui.spacer();
+                                ui.text(format_args!("{} 条 · 置顶 {}", stats.0, stats.1))
+                                    .muted()
+                                    .text_sm();
+                            });
+                            ui.text("默认 1,000 条。保存后立即按新上限清理，操作不可撤销。")
+                                .muted()
+                                .text_sm();
+                        }
+                        SettingsSection::Startup => {
+                            ui.text("启动").text_size(18).font_semibold();
+                            ui.text("登录 Windows 后自动在托盘运行，不弹出历史窗口。")
+                                .muted()
+                                .text_sm();
+
+                            ui.row().w_fill().items_center().children(|ui| {
+                                if ui.switch(&mut autostart, "开机启动").changed() {
+                                    toggle_autostart = true;
+                                }
+                                ui.spacer();
+                                ui.text("默认关闭").muted().text_sm();
+                            });
+
+                            if !autostart_status.is_empty() {
+                                ui.text(&autostart_status)
+                                    .text_sm()
+                                    .text_color(theme.accent);
+                            }
+
+                            ui.separator();
+
+                            ui.text("写入当前用户的启动项，不需要管理员权限，也不会改动其他启动项。")
+                                .muted()
+                                .text_sm();
+                        }
                         SettingsSection::About => {
                             ui.text("关于").text_size(18).font_semibold();
                             ui.row().gap(12).items_center().children(|ui| {
@@ -185,6 +258,14 @@ impl HistoryApp {
         });
 
         self.settings_section = section;
+        // 加减与输入改的是本帧副本，回写后下一帧才会显示新值；落库仍等「保存」。
+        self.capacity = capacity;
+        if save_capacity {
+            self.apply_capacity(capacity);
+        }
+        if toggle_autostart {
+            self.apply_autostart(autostart);
+        }
         if begin {
             self.begin_capture();
         }

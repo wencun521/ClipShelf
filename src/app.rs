@@ -10,7 +10,8 @@ use cpui_desktop::{
 
 use crate::domain::HistoryItem;
 use crate::event::AppEvent;
-use crate::infrastructure::database::Reply;
+use crate::infrastructure::database::{self, Reply};
+use crate::infrastructure::windows::autostart;
 use crate::infrastructure::windows::clipboard;
 use crate::infrastructure::windows::paste::{PendingPaste, Target};
 use crate::session::{Session, fmt_relative_time};
@@ -19,8 +20,16 @@ pub const APP_ID: &str = "com.local.clipboard-history";
 
 /// 设置表里保存快捷键的键名，值与 `Shortcut::to_text` 一致。
 const SHORTCUT_SETTING: &str = "shortcut";
+/// 设置表里保存容量上限的键名，与数据库初始化时的默认值同名。
+const CAPACITY_SETTING: &str = "capacity";
+/// 首次使用的隐私提示是否已确认。
+const PRIVACY_SETTING: &str = "privacy_ack";
 pub(crate) const DEFAULT_SHORTCUT: &str = "mod-shift-v";
 const SHORTCUT_DESCRIPTION: &str = "唤出剪贴板历史";
+
+/// 容量上限的可设置范围，避免用户填出 0 或过大的值。
+pub(crate) const CAPACITY_MIN: i64 = 100;
+pub(crate) const CAPACITY_MAX: i64 = 100_000;
 
 /// 托盘右键菜单所在的小窗口。
 const TRAY_MENU_WINDOW: &str = "tray-menu";
@@ -38,6 +47,8 @@ pub(crate) enum Filter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     Shortcut,
+    Capacity,
+    Startup,
     About,
 }
 
@@ -89,6 +100,14 @@ pub struct HistoryApp {
     capture_restore: bool,
     pub(crate) settings_open: bool,
     pub(crate) settings_section: SettingsSection,
+    /// 设置页展示的容量上限与改动反馈。
+    pub(crate) capacity: i64,
+    pub(crate) capacity_status: String,
+    /// 开机启动的当前状态与改动反馈。
+    pub(crate) autostart: bool,
+    pub(crate) autostart_status: String,
+    /// 首次启动时是否还需要展示隐私提示。
+    pub(crate) privacy_pending: bool,
     pub(crate) shortcut_status: String,
     tray: Option<Tray>,
     pub(crate) tray_menu_focused: bool,
@@ -133,6 +152,14 @@ impl HistoryApp {
             None => "监听中".to_string(),
         };
         let shortcut_registered = setup.shortcut_error.is_none();
+        // 首次启动读取一次：没有确认记录就展示隐私提示。
+        let privacy_pending = setup
+            .session
+            .setting(PRIVACY_SETTING)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some("1");
         Self {
             session: setup.session,
             events: setup.events,
@@ -144,6 +171,11 @@ impl HistoryApp {
             capture_restore: false,
             settings_open: false,
             settings_section: SettingsSection::Shortcut,
+            capacity: database::DEFAULT_CAPACITY,
+            capacity_status: String::new(),
+            autostart: false,
+            autostart_status: String::new(),
+            privacy_pending,
             shortcut_status: String::new(),
             tray: None,
             tray_menu_focused: false,
@@ -372,6 +404,16 @@ impl HistoryApp {
         self.detail_item = None;
         self.settings_open = true;
         self.shortcut_status.clear();
+        self.capacity_status.clear();
+        self.autostart_status.clear();
+        self.capacity = self
+            .session
+            .setting(CAPACITY_SETTING)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(database::DEFAULT_CAPACITY);
+        self.autostart = autostart::enabled();
     }
 
     /// 录制阶段先取消全局注册，避免新组合键被旧快捷键抢先处理。
@@ -473,6 +515,47 @@ impl HistoryApp {
                 self.persist_shortcut();
             }
             Err(err) => self.shortcut_status = describe_shortcut_error(default, &err),
+        }
+    }
+
+    /// 保存容量上限并立即清理超出部分，避免旧记录要等下一次复制才被删掉。
+    pub(crate) fn apply_capacity(&mut self, capacity: i64) {
+        let capacity = capacity.clamp(CAPACITY_MIN, CAPACITY_MAX);
+        self.capacity = capacity;
+        if let Err(err) = self.session.set_setting(CAPACITY_SETTING, &capacity.to_string()) {
+            self.capacity_status = format!("保存失败：{err}");
+            return;
+        }
+        match self.session.trim() {
+            Ok(0) => self.capacity_status = format!("已保存：最多保留 {capacity} 条"),
+            Ok(evicted) => {
+                self.capacity_status = format!("已保存：最多保留 {capacity} 条，清理 {evicted} 条旧记录");
+                self.refresh();
+            }
+            Err(err) => self.capacity_status = format!("已保存，但清理失败：{err}"),
+        }
+    }
+
+    /// 写入或删除当前用户的启动项；失败时保留原来的开关状态。
+    pub(crate) fn apply_autostart(&mut self, enabled: bool) {
+        match autostart::set(enabled) {
+            Ok(()) => {
+                self.autostart = enabled;
+                self.autostart_status = if enabled {
+                    "已启用：登录 Windows 后在托盘启动".to_string()
+                } else {
+                    "已关闭开机启动".to_string()
+                };
+            }
+            Err(err) => self.autostart_status = format!("设置失败：{err}"),
+        }
+    }
+
+    /// 隐私提示确认后写入标记，之后不再出现。
+    pub(crate) fn acknowledge_privacy(&mut self) {
+        self.privacy_pending = false;
+        if let Err(err) = self.session.set_setting(PRIVACY_SETTING, "1") {
+            self.status = format!("隐私提示状态保存失败：{err}");
         }
     }
 

@@ -142,6 +142,15 @@ impl Session {
         }
     }
 
+    /// 按当前容量上限清理最旧的非置顶记录，返回删掉的条数。
+    pub fn trim(&self) -> Result<usize, String> {
+        match self.call(|reply| Command::Trim { reply })? {
+            Reply::Done { affected } => Ok(affected),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
     /// 写回剪贴板并登记抑制信息：序列号 + 内容哈希，双重兜底。
     pub fn write_back(&mut self, text: &str) -> Result<u32, String> {
         let seq = crate::infrastructure::windows::clipboard::write_text(text)?;
