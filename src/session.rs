@@ -245,6 +245,16 @@ impl Session {
         Ok(sequence)
     }
 
+    /// 把任意文本（例如文件路径）写回剪贴板，并登记同样的抑制信息。
+    pub fn write_text_back(&mut self, text: &str) -> Result<u32, String> {
+        let sequence = crate::infrastructure::windows::clipboard::write_text(text)?;
+        self.suppression = Some(Suppression {
+            hash: content_hash(text),
+            seq: sequence,
+        });
+        Ok(sequence)
+    }
+
     /// 判定这次系统通知是否由本应用写回触发；匹配后清空预期，避免误吞后续外部复制。
     pub fn is_internal_write(&mut self, seq: u32, capture: &ClipboardCapture) -> bool {
         let Some(expected) = self.suppression.take() else {

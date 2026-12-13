@@ -1,0 +1,129 @@
+//! 历史记录的右键动作表：列表右键与详情「更多」共用同一套分组和文案。
+
+use cpui::{IconName, Ui};
+
+use crate::app::Action;
+use crate::domain::ItemKind;
+
+/// 菜单只需要记录的展示快照，避免在菜单闭包里借用列表或详情。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MenuTarget {
+    pub(crate) id: i64,
+    pub(crate) kind: ItemKind,
+    pub(crate) pinned: bool,
+    pub(crate) favorite: bool,
+}
+
+/// 菜单选择；详情不是 `Action`，由调用方打开抽屉。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MenuChoice {
+    Action(Action),
+    Detail(i64),
+}
+
+/// 在一个已经打开的菜单面板里声明动作，返回本次选中的条目。
+///
+/// 分组顺序固定：取用 → 查看/导出 → 整理 → 删除。`with_detail` 在详情抽屉里为
+/// `false`，避免出现点了没有反应的「详情」。
+pub(crate) fn items(ui: &mut Ui<'_>, target: MenuTarget, with_detail: bool) -> Option<MenuChoice> {
+    let mut choice = None;
+
+    // 取用
+    if ui.menu_item("粘贴").icon(IconName::Clipboard).clicked() {
+        choice = Some(MenuChoice::Action(Action::Paste(target.id)));
+    }
+    match target.kind {
+        ItemKind::Files => {
+            if ui
+                .menu_item("粘贴为路径")
+                .icon(IconName::FileText)
+                .clicked()
+            {
+                choice = Some(MenuChoice::Action(Action::PasteAsPath(target.id)));
+            }
+            if ui.menu_item("复制文件").icon(IconName::Copy).clicked() {
+                choice = Some(MenuChoice::Action(Action::Copy(target.id)));
+            }
+            if ui.menu_item("复制路径").icon(IconName::Link).clicked() {
+                choice = Some(MenuChoice::Action(Action::CopyPath(target.id)));
+            }
+        }
+        ItemKind::Image => {
+            if ui.menu_item("复制图片").icon(IconName::Copy).clicked() {
+                choice = Some(MenuChoice::Action(Action::Copy(target.id)));
+            }
+        }
+        ItemKind::Text => {
+            if ui.menu_item("复制").icon(IconName::Copy).clicked() {
+                choice = Some(MenuChoice::Action(Action::Copy(target.id)));
+            }
+        }
+    }
+
+    // 查看/导出
+    let has_view = with_detail || matches!(target.kind, ItemKind::Image | ItemKind::Files);
+    if has_view {
+        ui.menu_separator();
+    }
+    if with_detail && ui.menu_item("详情").icon(IconName::Eye).clicked() {
+        choice = Some(MenuChoice::Detail(target.id));
+    }
+    match target.kind {
+        ItemKind::Image => {
+            if ui.menu_item("另存为图片…").icon(IconName::Save).clicked() {
+                choice = Some(MenuChoice::Action(Action::SaveImage(target.id)));
+            }
+        }
+        ItemKind::Files => {
+            if ui
+                .menu_item("打开所在位置")
+                .icon(IconName::FolderOpen)
+                .clicked()
+            {
+                choice = Some(MenuChoice::Action(Action::RevealFiles(target.id)));
+            }
+        }
+        ItemKind::Text => {}
+    }
+
+    // 整理
+    ui.menu_separator();
+    if ui
+        .menu_item(if target.favorite {
+            "取消收藏"
+        } else {
+            "收藏"
+        })
+        .icon(IconName::Star)
+        .clicked()
+    {
+        choice = Some(MenuChoice::Action(Action::Favorite(
+            target.id,
+            !target.favorite,
+        )));
+    }
+    if ui
+        .menu_item(if target.pinned {
+            "取消置顶"
+        } else {
+            "置顶"
+        })
+        .icon(IconName::Pin)
+        .clicked()
+    {
+        choice = Some(MenuChoice::Action(Action::Pin(target.id, !target.pinned)));
+    }
+
+    // 危险
+    ui.menu_separator();
+    if ui
+        .menu_item("删除")
+        .icon(IconName::Trash)
+        .danger()
+        .clicked()
+    {
+        choice = Some(MenuChoice::Action(Action::Delete(target.id)));
+    }
+
+    choice
+}

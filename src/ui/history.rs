@@ -4,6 +4,7 @@ use cpui::{Color, IconName, Key, Ui};
 
 use crate::app::{Action, Filter, HistoryApp};
 use crate::domain::ItemKind;
+use crate::ui::item_menu::{self, MenuChoice, MenuTarget};
 
 const ROW_HEIGHT: f32 = 66.0;
 
@@ -93,7 +94,9 @@ impl HistoryApp {
 
         let mut moved = false;
         // 隐私提示是模态弹层：打开时不能抢走它的 Esc，也不能让方向键和 Enter 落到列表。
-        let selecting = !self.detail_open && !ui.is_dialog_open("privacy");
+        // 右键菜单打开时，方向键和 Enter 属于菜单，列表不再处理。
+        let selecting =
+            !self.detail_open && !ui.is_dialog_open("privacy") && self.menu_row_id.is_none();
         if selecting && ui.take_key(Key::Escape) {
             ui.hide_window();
         }
@@ -119,6 +122,7 @@ impl HistoryApp {
         }
 
         if self.items.is_empty() {
+            self.menu_row_id = None;
             let (title, description) = if !self.query.trim().is_empty() {
                 ("没有匹配的记录", "换个关键词试试，或清空搜索查看全部。")
             } else if self.filter == Filter::Images {
@@ -151,6 +155,7 @@ impl HistoryApp {
             let previous_hover = self.hovered_row;
             let mut hovered_now = None;
             let mut clicked_row = None;
+            let mut context_row = None;
 
             let response = ui
                 .list(rows.len())
@@ -314,6 +319,11 @@ impl HistoryApp {
 
                         if row_response.hovered() {
                             hovered_now = Some(index);
+                            // 菜单在列表层级声明，避免被虚拟列表裁剪；这里只记录命中的行。
+                            if ui.input().secondary {
+                                clicked_row = Some(index);
+                                context_row = Some(row.id);
+                            }
                         }
                         if row_response.double_clicked()
                             && action.is_none()
@@ -333,7 +343,42 @@ impl HistoryApp {
             if moved {
                 ui.scroll_to_row(&response, self.selected.min(rows.len() - 1));
             }
+            if let Some(id) = context_row {
+                self.menu_row_id = Some(id);
+            }
             self.rows = rows;
+
+            if let Some(id) = self.menu_row_id {
+                let target = self
+                    .rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map(|row| MenuTarget {
+                        id: row.id,
+                        kind: row.kind,
+                        pinned: row.pinned,
+                        favorite: row.favorite,
+                    });
+                if let Some(target) = target {
+                    match ui
+                        .context_menu(&response)
+                        .children(|ui| item_menu::items(ui, target, true))
+                    {
+                        Some(Some(choice)) => {
+                            self.menu_row_id = None;
+                            match choice {
+                                MenuChoice::Action(next) => action = Some(next),
+                                MenuChoice::Detail(id) => open_detail = Some(id),
+                            }
+                        }
+                        Some(None) => {}
+                        // 点击外部、Esc 或列表刷新后菜单已关闭。
+                        None => self.menu_row_id = None,
+                    }
+                } else {
+                    self.menu_row_id = None;
+                }
+            }
         }
 
         self.footer(ui);
@@ -455,6 +500,29 @@ impl HistoryApp {
                             .clicked()
                         {
                             sheet_action = Some(Action::Favorite(item.id, !item.is_favorite));
+                        }
+                        // 详情里的「更多」复用列表右键的同一份动作表。
+                        // 图标按钮保持底部操作行在 408 宽的抽屉里不换行。
+                        let more = ui
+                            .button("更多操作")
+                            .icon(IconName::More)
+                            .icon_only()
+                            .outline()
+                            .aria_label("更多操作")
+                            .tooltip("更多操作")
+                            .response();
+                        let menu_target = MenuTarget {
+                            id: item.id,
+                            kind: item.kind,
+                            pinned: item.is_pinned,
+                            favorite: item.is_favorite,
+                        };
+                        if let Some(Some(choice)) = ui
+                            .dropdown_menu(&more)
+                            .children(|ui| item_menu::items(ui, menu_target, false))
+                            && let MenuChoice::Action(next) = choice
+                        {
+                            sheet_action = Some(next);
                         }
                         ui.spacer();
                         if ui.button("删除").icon(IconName::Trash).ghost().clicked() {

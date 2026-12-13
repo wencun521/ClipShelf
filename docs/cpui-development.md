@@ -49,6 +49,7 @@ if confirmed {
 3. 当前行高为 66，预览最多两行。改字号、间距或按钮大小时，同时验证窄窗口和高缩放。键盘移动后通过 `ui.scroll_to_row` 跟随选中行。
 4. 通过 `RowView::from_item` 缓存预览。打开详情时才计算字符数、行数和时间，绘制时借用正文。短计数可用 `format_args!`。避免在绘制循环里反复扫描或克隆全文。
 5. 详情用 [sheet](https://cpui.io/zh-cn/components/sheet/)，清空用确认框。弹层打开时，暂停底层列表的方向键、Enter 和 Esc 处理；首次隐私提示同样计入弹层状态，避免 `take_key` 抢走弹层的 Esc。设置页是独立页面而非弹层，进入后不再绘制历史列表；新增其他设置分类时使用 `sidebar_item` 扩展左侧导航。
+6. 右键菜单用 `ui.context_menu`，并在列表层级声明：行内声明会落入虚拟列表的裁剪范围。行闭包里只记录右键命中的记录 ID，帧末按该 ID 读取行快照并重新声明菜单；菜单打开期间同样暂停列表的键盘处理，方向键、Enter 和 Esc 由菜单接管。菜单动作表放在 [item_menu.rs](../src/ui/item_menu.rs)，详情「更多」复用同一函数，避免两份行为漂移。
 
 **待回归的边界**：列表的 Esc 处理已移到非空判断外，搜索无结果时应单独验证。双击触发 `Action::Paste`，普通复制触发 `Action::Copy`，写回失败均保留窗口。双击额外通过 [paste.rs](../src/infrastructure/windows/paste.rs) 检查原窗口、焦点及剪贴板序列号。发送按键成功不代表目标已接收文本。复制次数遵循[写回与计数决策](decisions/0002-write-back-and-counting.md)。
 
