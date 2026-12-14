@@ -46,7 +46,7 @@ if confirmed {
 
 1. 查询词或筛选变化时，重置选中位置并从第一页刷新。检查空列表后再计算末行索引。
 2. 保留 `.row_key(|index| rows[index].id)`。置顶、搜索和新记录都会改变下标。键盘导航使用下标，复制、置顶、删除使用记录 ID。若要刷新后仍选中同一条记录，另存 ID 并在新列表中重新定位，行键不会自动维护应用的 `selected`。
-3. 当前行高为 82：顶部是类型/大小/时间与操作区，下方是图标和最多两行预览。改字号、间距或按钮大小时，同时验证窄窗口和高缩放。文件图标按路径惰性读取 Windows Shell 图标并缓存，刷新行快照时不访问系统。键盘移动后通过 `ui.scroll_to_row` 跟随选中行。
+3. 当前行高为 82：顶部是类型/大小/时间与操作区，下方是图标和最多两行预览。改字号、间距或按钮大小时，同时验证窄窗口和高缩放。文件图标按路径惰性读取 Windows Shell 图标并缓存，刷新行快照时不访问系统。键盘移动后通过 `ui.scroll_to_row` 跟随选中行。悬停状态按记录 ID 保存，避免列表重排时在同一索引上误显按钮。`children_with_response` 返回时已声明完行内组件，悬停目标变化后调用 `ui.request_repaint()` 补一帧。
 4. 通过 `RowView::from_item` 缓存预览。打开详情时才计算字符数、行数和时间，绘制时借用正文。短计数可用 `format_args!`。避免在绘制循环里反复扫描或克隆全文。
 5. 详情用 [sheet](https://cpui.io/zh-cn/components/sheet/)，清空用确认框。弹层打开时，暂停底层列表的方向键、Enter 和 Esc 处理；首次隐私提示同样计入弹层状态，避免 `take_key` 抢走弹层的 Esc。设置页是独立页面而非弹层，进入后不再绘制历史列表；新增其他设置分类时使用 `sidebar_item` 扩展左侧导航。
 6. 右键菜单用 `ui.context_menu`，并在列表层级声明：行内声明会落入虚拟列表的裁剪范围。行闭包里只记录右键命中的记录 ID，帧末按该 ID 读取行快照并重新声明菜单；菜单打开期间同样暂停列表的键盘处理，方向键、Enter 和 Esc 由菜单接管。菜单动作表放在 [item_menu.rs](../src/ui/item_menu.rs)，详情「更多」复用同一函数，避免两份行为漂移。
@@ -75,7 +75,7 @@ if confirmed {
 
 ## 4. 后续建议：设置与主题
 
-当前默认跟随系统外观，设置页「外观」可切换跟随系统／浅色／深色并持久化。设置页是独立页面：左侧 `sidebar_item` 分类导航，右侧为对应设置区。CPUI 的侧边栏条目用 `theme.muted` 画选中和悬停底色；若侧边栏容器也使用 `muted`，选中态会与背景重合，需通过 `ui.with_theme` 给条目主题的 `muted` 混入少量强调色。全局快捷键已支持录制与持久化（`settings.shortcut`，默认 `mod-shift-v`）：录制时先注销旧快捷键，从 `ui.input().shortcuts` 读取组合键，注册成功才保存；取消或离开设置页恢复旧快捷键。主题偏好存于 `settings.appearance`（`system`／`light`／`dark`），启动时用 `Options::appearance` 恢复，切换时调用 `ui.set_appearance` 并写入设置。
+当前默认跟随系统外观，设置页「外观」可切换跟随系统／浅色／深色并持久化。设置页宽度小于 520 时用标题栏 `select` 切换分类，更宽时用左侧 `sidebar_item` 导航。CPUI 的侧边栏条目用 `theme.muted` 画选中和悬停底色；若侧边栏容器也使用 `muted`，选中态会与背景重合，需通过 `ui.with_theme` 给条目主题的 `muted` 混入少量强调色。全局快捷键已支持录制与持久化（`settings.shortcut`，默认 `mod-shift-v`）：录制时先注销旧快捷键，从 `ui.input().shortcuts` 读取组合键，注册成功才保存；取消或离开设置页恢复旧快捷键。主题偏好存于 `settings.appearance`（`system`／`light`／`dark`），启动时用 `Options::appearance` 恢复，切换时调用 `ui.set_appearance` 并写入设置。
 
 「存储」分类展示数据库路径，用 `FileDialog::open_folder` 选择目标文件夹，结果由 `file_dialog_outcome` 在后续帧返回；迁移走 `Session::move_database`，由存储线程执行 `VACUUM INTO`、写 `config.txt` 并热切换连接。清空历史的确认框也在这里声明，避免历史页再保留第二套弹层入口。
 

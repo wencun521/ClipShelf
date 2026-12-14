@@ -4,9 +4,43 @@ use cpui::{Color, IconName, Key, Ui};
 
 use crate::app::{Action, Filter, HistoryApp};
 use crate::domain::ItemKind;
+use crate::infrastructure::database::Stats;
 use crate::ui::item_menu::{self, MenuChoice, MenuTarget};
 
 const ROW_HEIGHT: f32 = 82.0;
+
+fn filter_bar(ui: &mut Ui<'_>, filter: &mut Filter, stats: Stats) {
+    let filters = [
+        (Filter::All, "全部", IconName::Layers, stats.total),
+        (Filter::Images, "图片", IconName::Image, stats.images),
+        (Filter::Files, "文件", IconName::Files, stats.files),
+        (Filter::Favorites, "收藏", IconName::Star, stats.favorites),
+        (Filter::Pinned, "置顶", IconName::Pin, stats.pinned),
+    ];
+    let compact = ui.window_size().0 < 600.0;
+    let mut theme = ui.theme();
+    theme.foreground = theme.accent;
+    theme.spacing = 4.0;
+    ui.with_theme(theme, |ui| {
+        ui.segmented(filter)
+            .w_fill()
+            .aria_label("筛选历史")
+            .children(|group| {
+                for (kind, label, icon, count) in filters {
+                    let item = group
+                        .item(kind, label)
+                        .icon(icon)
+                        .icon_only()
+                        .tooltip(format_args!("{label} · {count} 条"));
+                    if compact && count > 999 {
+                        item.badge("999+");
+                    } else {
+                        item.badge(count);
+                    }
+                }
+            });
+    });
+}
 
 impl HistoryApp {
     pub(crate) fn history(&mut self, ui: &mut Ui<'_>) {
@@ -44,12 +78,25 @@ impl HistoryApp {
             self.refresh();
         }
 
+        let narrow = ui.window_size().0 < 460.0;
         let stats = self.stats;
         let total = self.total;
         let has_more = (self.items.len() as i64) < total;
         let mut filter = self.filter;
-        let mut filter_changed = false;
         let mut load_more_clicked = false;
+        let show_total = !self.query.trim().is_empty();
+        let separate_page_row = narrow || (show_total && has_more && ui.window_size().0 < 540.0);
+        let mut pagination = |ui: &mut Ui<'_>| {
+            if separate_page_row || show_total {
+                ui.text(format_args!("共 {total} 条")).muted().text_sm();
+            }
+            if separate_page_row {
+                ui.spacer();
+            }
+            if has_more && ui.button("加载更多").small().ghost().clicked() {
+                load_more_clicked = true;
+            }
+        };
         ui.row()
             .w_fill()
             .px(14)
@@ -57,33 +104,16 @@ impl HistoryApp {
             .gap(8)
             .items_center()
             .children(|ui| {
-                let mut tabs_theme = theme;
-                tabs_theme.foreground = theme.accent;
-                filter_changed = ui.with_theme(tabs_theme, |ui| {
-                    ui.tabs(
-                        &mut filter,
-                        &[
-                            (Filter::All, format_args!("全部  {}", stats.total)),
-                            (Filter::Images, format_args!("图片 {}", stats.images)),
-                            (Filter::Files, format_args!("文件 {}", stats.files)),
-                            (Filter::Favorites, format_args!("收藏 {}", stats.favorites)),
-                            (Filter::Pinned, format_args!("置顶 {}", stats.pinned)),
-                        ],
-                    )
-                    .line()
-                    .aria_label("筛选历史")
-                    .changed()
-                });
-                ui.spacer();
-                if has_more && ui.button("加载更多").small().ghost().clicked() {
-                    load_more_clicked = true;
-                }
-                if !self.query.trim().is_empty() {
-                    ui.text(format_args!("共 {total} 条")).muted().text_sm();
+                filter_bar(ui, &mut filter, stats);
+                if !separate_page_row {
+                    pagination(ui);
                 }
             });
+        if separate_page_row && (has_more || show_total) {
+            ui.row().w_fill().px(14).items_center().children(pagination);
+        }
         ui.separator();
-        if filter_changed {
+        if filter != self.filter {
             self.filter = filter;
             self.selected = 0;
             self.refresh();
@@ -122,6 +152,7 @@ impl HistoryApp {
         }
 
         if self.items.is_empty() {
+            self.hovered_row = None;
             self.menu_row_id = None;
             let (title, description) = if !self.query.trim().is_empty() {
                 ("没有匹配的记录", "换个关键词试试，或清空搜索查看全部。")
@@ -165,7 +196,7 @@ impl HistoryApp {
                 .show(|ui, index| {
                     let row = &rows[index];
                     let is_selected = index == selected;
-                    let show_actions = is_selected || previous_hover == Some(index);
+                    let show_actions = previous_hover == Some(row.id);
                     let background = if is_selected {
                         theme.background.mix(theme.accent, 0.10)
                     } else {
@@ -222,16 +253,6 @@ impl HistoryApp {
                                         // 固定宽度，悬停时操作出现也不会让元信息跳动。
                                         ui.row().w(142).items_center().gap(2).children(|ui| {
                                             ui.spacer();
-                                            if row.favorite && !show_actions {
-                                                ui.icon(IconName::Star)
-                                                    .size(16)
-                                                    .text_color(theme.warning);
-                                            }
-                                            if row.pinned && !show_actions {
-                                                ui.icon(IconName::Pin)
-                                                    .size(17)
-                                                    .text_color(theme.accent);
-                                            }
                                             if show_actions {
                                                 if ui
                                                     .button("详情")
@@ -358,7 +379,7 @@ impl HistoryApp {
                         });
 
                         if row_response.hovered() {
-                            hovered_now = Some(index);
+                            hovered_now = Some(row.id);
                             // 菜单在列表层级声明，避免被虚拟列表裁剪；这里只记录命中的行。
                             if ui.input().secondary {
                                 clicked_row = Some(index);
@@ -376,7 +397,11 @@ impl HistoryApp {
                     });
                 });
 
-            self.hovered_row = hovered_now;
+            // 行内控件在取得悬停响应之前已绘制，切换时补一帧，鼠标停住也能及时更新。
+            if previous_hover != hovered_now {
+                self.hovered_row = hovered_now;
+                ui.request_repaint();
+            }
             if let Some(index) = clicked_row {
                 self.selected = index;
             }
@@ -449,7 +474,8 @@ impl HistoryApp {
             let kind = item.kind;
             let file_count = item.file_count();
             let bitmap = self.detail_bitmap.as_ref();
-            let _ = ui.sheet("detail").title("详情").size(408).children(|ui| {
+            let width = (ui.window_size().0 - 16.0).min(408.0);
+            let _ = ui.sheet("detail").title("详情").size(width).children(|ui| {
                 ui.column().h_fill().w_fill().gap(10).children(|ui| {
                     ui.row().gap(6).children(|ui| {
                         match kind {
@@ -531,19 +557,21 @@ impl HistoryApp {
                         if ui.button("复制").icon(IconName::Copy).primary().clicked() {
                             sheet_action = Some(Action::Copy(item.id));
                         }
-                        if ui.button(pin_label).icon(IconName::Pin).outline().clicked() {
+                        let pin = ui.button(pin_label).icon(IconName::Pin).outline();
+                        let pin = if narrow { pin.icon_only().tooltip(pin_label) } else { pin };
+                        if pin.clicked() {
                             sheet_action = Some(Action::Pin(item.id, !item.is_pinned));
                         }
-                        if ui
-                            .button(favorite_label)
-                            .icon(IconName::Star)
-                            .outline()
-                            .clicked()
-                        {
+                        let favorite = ui.button(favorite_label).icon(IconName::Star).outline();
+                        let favorite = if narrow {
+                            favorite.icon_only().tooltip(favorite_label)
+                        } else {
+                            favorite
+                        };
+                        if favorite.clicked() {
                             sheet_action = Some(Action::Favorite(item.id, !item.is_favorite));
                         }
                         // 详情里的「更多」复用列表右键的同一份动作表。
-                        // 图标按钮保持底部操作行在 408 宽的抽屉里不换行。
                         let more = ui
                             .button("更多操作")
                             .icon(IconName::More)
@@ -567,7 +595,9 @@ impl HistoryApp {
                             sheet_action = Some(next);
                         }
                         ui.spacer();
-                        if ui.button("删除").icon(IconName::Trash).ghost().clicked() {
+                        let delete = ui.button("删除").icon(IconName::Trash).ghost();
+                        let delete = if narrow { delete.icon_only().tooltip("删除") } else { delete };
+                        if delete.clicked() {
                             sheet_action = Some(Action::Delete(item.id));
                         }
                     });
@@ -621,6 +651,7 @@ impl HistoryApp {
 
     fn header(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let narrow = ui.window_size().0 < 400.0;
         ui.row()
             .w_fill()
             .drag_window()
@@ -628,7 +659,7 @@ impl HistoryApp {
             .pr(8)
             .pt(8)
             .pb(8)
-            .gap(6)
+            .gap(if narrow { 5 } else { 6 })
             .items_center()
             .children(|ui| {
                 ui.row()
@@ -659,7 +690,9 @@ impl HistoryApp {
                     .rounded(4)
                     .bg(dot)
                     .children(|_| {});
-                ui.text(label).muted().text_sm();
+                if !narrow {
+                    ui.text(label).muted().text_sm();
+                }
 
                 ui.spacer();
 
@@ -807,15 +840,61 @@ impl HistoryApp {
                     if !feedback {
                         ui.spacer();
                     }
-                    ui.kbd("Ctrl");
-                    ui.kbd("Enter");
-                    ui.text("详情").muted().text_sm();
-                    if !feedback {
-                        ui.spacer();
+                    if ui.window_size().0 >= 400.0 {
+                        ui.kbd("Ctrl");
+                        ui.kbd("Enter");
+                        ui.text("详情").muted().text_sm();
+                        if !feedback {
+                            ui.spacer();
+                        }
                     }
                 }
                 ui.kbd("Esc");
                 ui.text("隐藏").muted().text_sm();
             });
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    struct Bar(Filter);
+
+    impl cpui::App for Bar {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let stats = Stats {
+                total: 100_000,
+                images: 4,
+                files: 7,
+                favorites: 1,
+                pinned: 0,
+            };
+            ui.row().w_fill().px(14).h(40).items_center().children(|ui| {
+                filter_bar(ui, &mut self.0, stats);
+            });
+        }
+    }
+
+    #[test]
+    fn all_filters_are_clickable_at_minimum_width() {
+        let mut bar = Bar(Filter::All);
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(345.0, 40.0, 1.0).unwrap();
+        ctx.frame(&mut target, &mut bar);
+        for (x, expected) in [
+            (110.0, Filter::Images),
+            (173.0, Filter::Files),
+            (235.0, Filter::Favorites),
+            (298.0, Filter::Pinned),
+            (45.0, Filter::All),
+        ] {
+            ctx.input.pointer = Some((x, 20.0));
+            ctx.input.pressed = true;
+            ctx.frame(&mut target, &mut bar);
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut bar);
+            assert_eq!(bar.0, expected);
+        }
     }
 }

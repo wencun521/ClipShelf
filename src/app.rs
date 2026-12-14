@@ -230,7 +230,7 @@ pub struct HistoryApp {
     pending_image_save: Option<i64>,
     /// 当前右键菜单对应的记录；菜单打开期间每帧都要重新声明。
     pub(crate) menu_row_id: Option<i64>,
-    pub(crate) hovered_row: Option<usize>,
+    pub(crate) hovered_row: Option<i64>,
     dirty: bool,
     paste_target: Option<Target>,
     pending_paste: Option<PendingPaste>,
@@ -656,6 +656,7 @@ impl HistoryApp {
         self.pending_paste = None;
         self.paste_keeps_open = false;
         self.menu_row_id = None;
+        self.hovered_row = None;
         self.dirty = true;
         app.show_window(Window::MAIN);
         app.focus_window(Window::MAIN);
@@ -926,6 +927,7 @@ impl App for HistoryApp {
         if ui.window() == Window::named(TRAY_MENU_WINDOW) {
             self.tray_menu(ui);
         } else if self.settings_open {
+            self.hovered_row = None;
             self.settings_page(ui);
         } else {
             self.history(ui);

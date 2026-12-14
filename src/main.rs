@@ -128,12 +128,13 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
         always_on_top,
     });
 
+    const WINDOW_WIDTH: u32 = 345;
     let options = Options::new("ClipShelf")
         .decorations(false)
         .appearance(appearance)
         .always_on_top(always_on_top)
-        .size(460, 640)
-        .min_size(460, 440)
+        .size(WINDOW_WIDTH, 640)
+        .min_size(WINDOW_WIDTH, 440)
         .centered()
         .icon(ui::brand::icon().clone())
         .app_id(APP_ID);

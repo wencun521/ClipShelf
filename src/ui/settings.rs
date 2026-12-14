@@ -70,35 +70,38 @@ impl HistoryApp {
         let mut save_appearance = false;
         let (mut pick_folder, mut reset_location) = (false, false);
 
+        let narrow = ui.window_size().0 < 520.0;
         ui.row().w_fill().fill().children(|ui| {
-            ui.column()
-                .w(168)
-                .h_fill()
-                .px(8)
-                .py(10)
-                .gap(2)
-                .bg(theme.muted)
-                .children(|ui| {
-                    ui.with_theme(nav_theme, |ui| {
-                        ui.sidebar_label("设置");
-                        ui.sidebar_item(&mut section, SettingsSection::Shortcut, "快捷键")
-                            .icon(IconName::Keyboard);
-                        ui.sidebar_item(&mut section, SettingsSection::Capacity, "容量")
-                            .icon(IconName::Database);
-                        ui.sidebar_item(&mut section, SettingsSection::Storage, "存储")
-                            .icon(IconName::HardDrive);
-                        ui.sidebar_item(&mut section, SettingsSection::Startup, "启动")
-                            .icon(IconName::Power);
-                        ui.sidebar_item(&mut section, SettingsSection::Appearance, "外观")
-                            .icon(IconName::Contrast);
-                        ui.sidebar_item(&mut section, SettingsSection::About, "关于")
-                            .icon(IconName::Info);
+            if !narrow {
+                ui.column()
+                    .w(168)
+                    .h_fill()
+                    .px(8)
+                    .py(10)
+                    .gap(2)
+                    .bg(theme.muted)
+                    .children(|ui| {
+                        ui.with_theme(nav_theme, |ui| {
+                            ui.sidebar_label("设置");
+                            ui.sidebar_item(&mut section, SettingsSection::Shortcut, "快捷键")
+                                .icon(IconName::Keyboard);
+                            ui.sidebar_item(&mut section, SettingsSection::Capacity, "容量")
+                                .icon(IconName::Database);
+                            ui.sidebar_item(&mut section, SettingsSection::Storage, "存储")
+                                .icon(IconName::HardDrive);
+                            ui.sidebar_item(&mut section, SettingsSection::Startup, "启动")
+                                .icon(IconName::Power);
+                            ui.sidebar_item(&mut section, SettingsSection::Appearance, "外观")
+                                .icon(IconName::Contrast);
+                            ui.sidebar_item(&mut section, SettingsSection::About, "关于")
+                                .icon(IconName::Info);
+                        });
+                        ui.spacer();
                     });
-                    ui.spacer();
-                });
-            ui.column().w(1).h_fill().bg(theme.border).children(|_| {});
+                ui.column().w(1).h_fill().bg(theme.border).children(|_| {});
+            }
 
-            ui.column().fill().px(22).py(18).children(|ui| {
+            ui.scroll().fill().px(if narrow { 14 } else { 22 }).py(18).children(|ui| {
                 ui.column().w_fill().max_w(560).gap(14).children(|ui| {
                     match section {
                         SettingsSection::Shortcut => {
@@ -449,10 +452,21 @@ impl HistoryApp {
                 {
                     back = true;
                 }
-                ui.text("设置")
-                    .text_size(15)
-                    .font_semibold()
-                    .tooltip("ClipShelf 设置");
+                if ui.window_size().0 < 520.0 {
+                    ui.select(&mut self.settings_section, &[
+                        (SettingsSection::Shortcut, "快捷键"),
+                        (SettingsSection::Capacity, "容量"),
+                        (SettingsSection::Storage, "存储"),
+                        (SettingsSection::Startup, "启动"),
+                        (SettingsSection::Appearance, "外观"),
+                        (SettingsSection::About, "关于"),
+                    ]).w(108).small().aria_label("设置分类");
+                } else {
+                    ui.text("设置")
+                        .text_size(15)
+                        .font_semibold()
+                        .tooltip("ClipShelf 设置");
+                }
                 ui.spacer();
                 self.window_controls(ui);
             });
