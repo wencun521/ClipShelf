@@ -690,10 +690,6 @@ impl HistoryApp {
         self.tray_menu_focused = false;
         self.dismiss_detail();
         let options = Options::new("ClipShelf")
-            .themes(
-                crate::ui::brand::light_theme(),
-                crate::ui::brand::dark_theme(),
-            )
             .decorations(false)
             .resizable(false)
             .skip_taskbar(true)

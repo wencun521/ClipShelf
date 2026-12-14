@@ -46,7 +46,7 @@ if confirmed {
 
 1. 查询词或筛选变化时，重置选中位置并从第一页刷新。检查空列表后再计算末行索引。
 2. 保留 `.row_key(|index| rows[index].id)`。置顶、搜索和新记录都会改变下标。键盘导航使用下标，复制、置顶、删除使用记录 ID。若要刷新后仍选中同一条记录，另存 ID 并在新列表中重新定位，行键不会自动维护应用的 `selected`。
-3. 当前行高为 80。左侧为固定 42 × 42 的图标区，首行高度固定，悬停时右上角显示操作按钮，标题按剩余宽度截断，第二行辅助信息的位置不变。改字号、间距或按钮大小时，同时验证窄窗口和高缩放。文件图标按路径惰性读取 Windows Shell 图标并缓存，刷新行快照时不访问系统。键盘移动后通过 `ui.scroll_to_row` 跟随选中行。悬停状态按记录 ID 保存，避免列表重排时在同一索引上误显按钮。`children_with_response` 返回时已声明完行内组件，悬停目标变化后调用 `ui.request_repaint()` 补一帧。
+3. 当前行高为 80。左侧为固定 48 × 42 的图标区，首行高度固定，悬停时右上角显示操作按钮，标题按剩余宽度截断，第二行辅助信息的位置不变。改字号、间距或按钮大小时，同时验证窄窗口和高缩放。文件图标按路径惰性读取 Windows Shell 图标并缓存，刷新行快照时不访问系统。键盘移动后通过 `ui.scroll_to_row` 跟随选中行。悬停状态按记录 ID 保存，避免列表重排时在同一索引上误显按钮。`children_with_response` 返回时已声明完行内组件，悬停目标变化后调用 `ui.request_repaint()` 补一帧。
 4. 通过 `RowView::from_item` 缓存预览。打开详情时才计算字符数、行数和时间，绘制时借用正文。短计数可用 `format_args!`。避免在绘制循环里反复扫描或克隆全文。
 5. 详情用 [sheet](https://cpui.io/zh-cn/components/sheet/)，清空用确认框。弹层打开时，暂停底层列表的方向键、Enter 和 Esc 处理；首次隐私提示同样计入弹层状态，避免 `take_key` 抢走弹层的 Esc。设置页是独立页面而非弹层，进入后不再绘制历史列表；新增其他设置分类时使用 `sidebar_item` 扩展左侧导航。
 6. 右键菜单用 `ui.context_menu`，并在列表层级声明：行内声明会落入虚拟列表的裁剪范围。行闭包里只记录右键命中的记录 ID，帧末按该 ID 读取行快照并重新声明菜单；菜单打开期间同样暂停列表的键盘处理，方向键、Enter 和 Esc 由菜单接管。菜单动作表放在 [item_menu.rs](../src/ui/item_menu.rs)，详情「更多」复用同一函数，避免两份行为漂移。
@@ -57,7 +57,7 @@ if confirmed {
 
 ## 3. 后台消息与桌面生命周期
 
-标题行使用 `drag_window()`，历史页「更多」使用 CPUI 下拉菜单，主窗口用 `ui.key_pressed(Key::Escape)` 判断未被菜单消费的 Esc。设置页最大化按钮标记 `maximize_button()`，关闭按钮与系统关闭请求共用 `hide_to_tray()`。Windows 自绘标题栏已使用 `Options::decorations(false)`。CPUI 0.3.0 的 `integrated_title_bar(true)` 仅在 macOS 扩展内容。窗口控制、启动模式和回归要求见 [Winc 界面调研](winc-ui-notes.md)。
+标题行使用 `drag_window()`，最大化按钮标记 `maximize_button()`，关闭按钮与系统关闭请求共用 `hide_to_tray()`。Windows 自绘标题栏已使用 `Options::decorations(false)`。CPUI 0.3.0 的 `integrated_title_bar(true)` 仅在 macOS 扩展内容。窗口控制、启动模式和回归要求见 [Winc 界面调研](winc-ui-notes.md)。
 
 当前 GUI 在 `run_gui` 中先获取单实例，再启动存储和监听线程。应用持有单实例、快捷键和托盘对象，`wire_sources` 连接唤醒器，托盘创建后单独绑定。窗口隐藏时仍由 `App::update` 消费消息。关闭主窗口走隐藏路径，托盘退出走 `app.quit()`。详见[桌面集成](https://cpui.io/zh-cn/guides/desktop/)。
 

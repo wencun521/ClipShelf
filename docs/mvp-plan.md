@@ -340,12 +340,6 @@ Release 构建成功，`cargo test --locked --offline` 10 项通过，新增类�
 
 [默认布局](assets/history-list.png)与[悬停效果](assets/history-hover.png)使用同一组示例数据。验证范围见 T28。`cargo test --locked --offline` 52 项通过，Release 构建成功。
 
-## 3.16 雾银与石墨主题（2026-12-14）
-
-历史页使用单色叠页标记、分段筛选器和圆角列表面板。标题栏保留固定、更多和关闭。暂停记录、设置、最小化和最大化或还原移入「更多」。暂停后可直接点击「已暂停」恢复记录。
-
-使用相同示例数据对照[浅色](assets/history-list.png)、[深色](assets/history-dark.png)和[悬停效果](assets/history-hover.png)。CPUI 离屏验证覆盖五个筛选入口、暂停与恢复、打开设置和 Esc 优先收起菜单。52 项测试通过，Release 构建成功。Windows 桌面窗口控制与高 DPI 显示仍待实机验收。
-
 ## 4. MVP 完成定义
 
 只有同时满足以下条件才称为 MVP 完成：

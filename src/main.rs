@@ -130,7 +130,6 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
 
     const WINDOW_WIDTH: u32 = 345;
     let options = Options::new("ClipShelf")
-        .themes(ui::brand::light_theme(), ui::brand::dark_theme())
         .decorations(false)
         .appearance(appearance)
         .always_on_top(always_on_top)
