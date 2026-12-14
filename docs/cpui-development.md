@@ -48,7 +48,7 @@ if confirmed {
 2. 保留 `.row_key(|index| rows[index].id)`。置顶、搜索和新记录都会改变下标。键盘导航使用下标，复制、置顶、删除使用记录 ID。若要刷新后仍选中同一条记录，另存 ID 并在新列表中重新定位，行键不会自动维护应用的 `selected`。
 3. 当前行高为 80。左侧为固定 48 × 42 的图标区，首行高度固定，悬停时右上角显示操作按钮，标题按剩余宽度截断，第二行辅助信息的位置不变。改字号、间距或按钮大小时，同时验证窄窗口和高缩放。文件图标按路径惰性读取 Windows Shell 图标并缓存，刷新行快照时不访问系统。键盘移动后通过 `ui.scroll_to_row` 跟随选中行。悬停状态按记录 ID 保存，避免列表重排时在同一索引上误显按钮。`children_with_response` 返回时已声明完行内组件，悬停目标变化后调用 `ui.request_repaint()` 补一帧。
 4. 通过 `RowView::from_item` 缓存预览。打开详情时才计算字符数、行数和时间，绘制时借用正文。短计数可用 `format_args!`。避免在绘制循环里反复扫描或克隆全文。
-5. 详情用 [sheet](https://cpui.io/zh-cn/components/sheet/)，清空用确认框。弹层打开时，暂停底层列表的方向键、Enter 和 Esc 处理；首次隐私提示同样计入弹层状态，避免 `take_key` 抢走弹层的 Esc。设置页是独立页面而非弹层，进入后不再绘制历史列表；新增其他设置分类时使用 `sidebar_item` 扩展左侧导航。
+5. 详情用 [sheet](https://cpui.io/zh-cn/components/sheet/)，清空用确认框。弹层打开时，暂停底层列表的方向键、Enter 和 Esc 处理；首次隐私提示同样计入弹层状态，避免 `take_key` 抢走弹层的 Esc。设置页是独立窗口（`Window::named("settings")`），不在历史窗口里切换；用 `ui.open_window` 在帧内创建，不要放进 `update()` 排队，因为 `update` 只在启动、被唤醒和关窗后运行。新增其他设置分类时使用 `sidebar_item` 扩展左侧导航。
 6. 右键菜单用 `ui.context_menu`，并在列表层级声明：行内声明会落入虚拟列表的裁剪范围。行闭包里只记录右键命中的记录 ID，帧末按该 ID 读取行快照并重新声明菜单；菜单打开期间同样暂停列表的键盘处理，方向键、Enter 和 Esc 由菜单接管。菜单动作表放在 [item_menu.rs](../src/ui/item_menu.rs)，详情「更多」复用同一函数，避免两份行为漂移。
 
 **待回归的边界**：列表的 Esc 处理已移到非空判断外，搜索无结果时应单独验证。双击触发 `Action::Paste`，普通复制触发 `Action::Copy`，写回失败均保留窗口。双击额外通过 [paste.rs](../src/infrastructure/windows/paste.rs) 检查原窗口、焦点及剪贴板序列号。发送按键成功不代表目标已接收文本。复制次数遵循[写回与计数决策](decisions/0002-write-back-and-counting.md)。

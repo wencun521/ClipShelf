@@ -67,10 +67,7 @@ impl HistoryApp {
             match action {
                 Action::Open => self.show_main_pending = true,
                 Action::TogglePause => self.toggle_pause(),
-                Action::Settings => {
-                    self.request_settings();
-                    self.show_main_pending = true;
-                }
+                Action::Settings => self.request_settings(ui),
                 Action::Quit => self.quit_pending = true,
             }
         }

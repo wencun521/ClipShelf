@@ -724,7 +724,7 @@ impl HistoryApp {
                     .tooltip("设置")
                     .clicked()
                 {
-                    self.request_settings();
+                    self.request_settings(ui);
                 }
                 ui.column().w(1).h(14).bg(theme.border).children(|_| {});
                 self.window_controls(ui);

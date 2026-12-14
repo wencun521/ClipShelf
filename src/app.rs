@@ -45,6 +45,12 @@ const TRAY_MENU_WINDOW: &str = "tray-menu";
 /// 托盘菜单的窗口尺寸，逻辑像素。
 const TRAY_MENU_SIZE: (f32, f32) = (216.0, 158.0);
 
+/// 独立的设置窗口：左侧分类导航，右侧设置内容。
+const SETTINGS_WINDOW: &str = "settings";
+/// 设置窗口的默认与最小尺寸，逻辑像素。
+const SETTINGS_SIZE: (f32, f32) = (640.0, 520.0);
+const SETTINGS_MIN_SIZE: (f32, f32) = (520.0, 420.0);
+
 /// 历史列表的筛选条件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Filter {
@@ -206,7 +212,6 @@ pub struct HistoryApp {
     shortcut_registered: bool,
     pub(crate) capturing_shortcut: bool,
     capture_restore: bool,
-    pub(crate) settings_open: bool,
     pub(crate) settings_section: SettingsSection,
     /// 设置页展示的容量上限与改动反馈。
     pub(crate) capacity: i64,
@@ -297,7 +302,6 @@ impl HistoryApp {
             shortcut_registered,
             capturing_shortcut: false,
             capture_restore: false,
-            settings_open: false,
             settings_section: SettingsSection::Shortcut,
             capacity: database::DEFAULT_CAPACITY,
             capacity_status: String::new(),
@@ -725,10 +729,9 @@ impl HistoryApp {
         }
     }
 
-    pub(crate) fn request_settings(&mut self) {
+    pub(crate) fn request_settings(&mut self, ui: &mut Ui<'_>) {
         self.dismiss_detail();
         self.menu_row_id = None;
-        self.settings_open = true;
         self.shortcut_status.clear();
         self.capacity_status.clear();
         self.autostart_status.clear();
@@ -744,6 +747,18 @@ impl HistoryApp {
             .and_then(|value| value.parse().ok())
             .unwrap_or(database::DEFAULT_CAPACITY);
         self.autostart = autostart::enabled();
+        // 在本帧末尾创建设置窗口；已打开时 CPUI 只会把它提到最前。
+        let options = Options::new("ClipShelf 设置")
+            .decorations(false)
+            .appearance(self.appearance)
+            // 主窗口固定在最前时，设置窗口也要压住它，避免被 345 宽的面板挡住。
+            .always_on_top(self.always_on_top)
+            .size(SETTINGS_SIZE.0, SETTINGS_SIZE.1)
+            .min_size(SETTINGS_MIN_SIZE.0, SETTINGS_MIN_SIZE.1)
+            .centered()
+            .icon(crate::ui::brand::icon().clone())
+            .app_id(APP_ID);
+        ui.open_window(Window::named(SETTINGS_WINDOW), options);
     }
 
     /// 录制阶段先取消全局注册，避免新组合键被旧快捷键抢先处理。
@@ -935,20 +950,19 @@ impl HistoryApp {
 
     pub(crate) fn close_settings(&mut self) {
         self.cancel_capture();
-        self.settings_open = false;
         self.shortcut_status.clear();
     }
 }
 
 impl App for HistoryApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // 保存对话框属于主窗口；托盘菜单窗口只负责绘制菜单。
-        if ui.window() != Window::named(TRAY_MENU_WINDOW) {
+        // 保存对话框属于主窗口；其它窗口不处理它的结果。
+        if ui.window() == Window::MAIN {
             self.finish_image_save(ui);
         }
         if ui.window() == Window::named(TRAY_MENU_WINDOW) {
             self.tray_menu(ui);
-        } else if self.settings_open {
+        } else if ui.window() == Window::named(SETTINGS_WINDOW) {
             self.hovered_row = None;
             self.settings_page(ui);
         } else {
@@ -959,6 +973,11 @@ impl App for HistoryApp {
     /// 关闭按钮收进托盘，不结束进程；真正退出由托盘菜单发起。
     fn close_requested(&mut self, window: Window) -> bool {
         if window == Window::named(TRAY_MENU_WINDOW) {
+            return true;
+        }
+        if window == Window::named(SETTINGS_WINDOW) {
+            // 设置窗口直接关闭；退出录制，避免全局快捷键一直处于停用状态。
+            self.close_settings();
             return true;
         }
         if self.quitting {
