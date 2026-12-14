@@ -19,7 +19,7 @@ use crate::infrastructure::windows::autostart;
 use crate::infrastructure::windows::clipboard;
 use crate::infrastructure::windows::paste::{PendingPaste, Target};
 use crate::infrastructure::windows::{preview, shell_icon};
-use crate::session::{Session, fmt_relative_time};
+use crate::session::{Session, fmt_absolute_time, fmt_relative_time};
 
 pub const APP_ID: &str = "com.local.clipboard-history";
 
@@ -120,7 +120,7 @@ impl RowView {
             ),
             ItemKind::Text => crate::ui::content_icon::classify(&preview),
         };
-        let time = fmt_relative_time(item.last_copied_at);
+        let time = fmt_absolute_time(item.last_copied_at);
         let can_preview = preview::available(item);
         let meta = match item.kind {
             ItemKind::Text => format!(

@@ -472,6 +472,25 @@ pub fn fmt_relative_time(timestamp: i64) -> String {
     }
 }
 
+/// 列表右上角的绝对时间：今天 14:32、昨天 18:04、12-10 09:20、2025-12-10。
+pub fn fmt_absolute_time(timestamp: i64) -> String {
+    let Some(utc) = chrono::DateTime::from_timestamp(timestamp, 0) else {
+        return "-".to_string();
+    };
+    let local = utc.with_timezone(&chrono::Local);
+    let today = chrono::Local::now().date_naive();
+    let day = local.date_naive();
+    if day == today {
+        local.format("%H:%M").to_string()
+    } else if day == today - chrono::Duration::days(1) {
+        format!("昨天 {}", local.format("%H:%M"))
+    } else if day.year() == today.year() {
+        local.format("%m-%d %H:%M").to_string()
+    } else {
+        local.format("%Y-%m-%d").to_string()
+    }
+}
+
 fn print_help() {
     println!(
         "命令：

@@ -330,6 +330,21 @@ impl HistoryApp {
                                             .w_fill()
                                             .truncate()
                                             .tooltip(&row.preview);
+                                        // 置顶与收藏是常驻状态：图标固定在时间左侧，
+                                        // 悬停时只是把时间换成按钮，图标不消失。
+                                        if row.pinned {
+                                            ui.icon(IconName::Pin)
+                                                .size(12)
+                                                .text_color(theme.accent)
+                                                .aria_label("置顶");
+                                        }
+                                        if row.favorite {
+                                            ui.icon(IconName::Star)
+                                                .size(12)
+                                                .text_color(theme.accent)
+                                                .aria_label("收藏");
+                                        }
+                                        // 右上角默认显示绝对时间，悬停后由操作按钮替换。
                                         if show_actions {
                                             match row_actions(ui, row) {
                                                 Some(MenuChoice::Action(next)) => {
@@ -340,6 +355,12 @@ impl HistoryApp {
                                                 }
                                                 None => {}
                                             }
+                                        } else {
+                                            ui.text(&row.time)
+                                                .muted()
+                                                .text_size(12)
+                                                .tabular_nums(true)
+                                                .truncate();
                                         }
                                     });
                                 ui.row().w_fill().items_center().gap(6).children(|ui| {
@@ -349,7 +370,6 @@ impl HistoryApp {
                                         .w_fill()
                                         .truncate()
                                         .tooltip(&row.meta);
-                                    ui.text(&row.time).muted().text_size(12);
                                 });
                             });
                         });
