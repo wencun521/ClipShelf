@@ -1,6 +1,6 @@
 //! 历史窗口：搜索、筛选、列表、详情抽屉与清空确认。
 
-use cpui::{Color, IconName, Key, Ui};
+use cpui::{Align, Gradient, IconName, Key, Ui};
 
 use crate::app::{Action, Filter, HistoryApp, RowView};
 use crate::domain::ItemKind;
@@ -46,45 +46,40 @@ fn filter_bar(ui: &mut Ui<'_>, filter: &mut Filter, stats: Stats) {
 fn row_visual(ui: &mut Ui<'_>, row: &RowView) {
     let t = ui.theme();
     let (icon, swatch) = row.icon;
-    let tone = match icon {
-        IconName::Link | IconName::Mail => t.accent,
-        IconName::Folder => t.warning,
-        IconName::Terminal | IconName::Code => t.success,
-        IconName::Palette => swatch.unwrap_or(t.accent),
-        _ => t.muted_foreground,
-    };
-    let bg = if row.thumbnail.is_some() {
-        t.muted
+    let ink = t.muted_foreground.mix(t.foreground, 0.38);
+    let tile = ui.column().w(42).h(42).center().rounded(11);
+    let tile = if row.thumbnail.is_some() {
+        tile.bg(t.surface)
     } else {
-        t.background.mix(tone, 0.09)
+        tile.bg_gradient(Gradient::linear(
+            165.,
+            t.surface.mix(t.muted, 0.18),
+            t.muted,
+        ))
     };
-    ui.column()
-        .w(48)
-        .h(42)
-        .center()
-        .bg(bg)
-        .rounded(7)
-        .children(|ui| {
-            if let Some(bitmap) = &row.thumbnail {
-                let (w, h) = bitmap.size();
-                let scale = (46.0 / w.max(1) as f32).min(40.0 / h.max(1) as f32);
-                ui.image(bitmap)
-                    .size(w as f32 * scale, h as f32 * scale)
-                    .alt("图片缩略图");
-            } else if let Some(color) = swatch {
-                ui.column()
-                    .w(22)
-                    .h(22)
-                    .rounded(5)
-                    .bordered()
-                    .bg(color)
-                    .children(|_| {});
-            } else if let Some(bitmap) = row.file_icon() {
-                ui.image(&bitmap).size(32, 32).alt("文件图标");
-            } else {
-                ui.icon(icon).size(21).text_color(tone);
-            }
-        });
+    tile.children(|ui| {
+        if let Some(bitmap) = &row.thumbnail {
+            let (w, h) = bitmap.size();
+            let scale = (40.0 / w.max(1) as f32).min(40.0 / h.max(1) as f32);
+            ui.image(bitmap)
+                .size(w as f32 * scale, h as f32 * scale)
+                .alt("图片缩略图");
+        } else if let Some(color) = swatch {
+            ui.column()
+                .w(22)
+                .h(22)
+                .rounded(5)
+                .bordered()
+                .bg(color)
+                .children(|_| {});
+        } else if icon == IconName::Folder {
+            ui.icon(icon).size(20).text_color(ink);
+        } else if let Some(bitmap) = row.file_icon() {
+            ui.image(&bitmap).size(32, 32).alt("文件图标");
+        } else {
+            ui.icon(icon).size(20).text_color(ink);
+        }
+    });
 }
 
 fn row_actions(ui: &mut Ui<'_>, row: &RowView) -> Option<MenuChoice> {
@@ -137,18 +132,20 @@ impl HistoryApp {
         let mut action: Option<Action> = None;
         let mut open_detail: Option<i64> = None;
 
-        self.header(ui);
+        let header_menu = self.header(ui);
 
         let mut query_changed = false;
-        ui.row().w_fill().px(12).pt(2).pb(7).children(|ui| {
+        ui.row().w_fill().px(15).pb(6).children(|ui| {
             ui.row()
                 .w_fill()
                 .h(36)
                 .items_center()
                 .px(7)
-                .rounded(9)
-                .bg(theme.muted)
-                .focus_within(|style| style.bg(theme.muted.mix(theme.accent, 0.05)))
+                .rounded(10)
+                .bg(theme.surface)
+                .bordered()
+                .shadow_sm()
+                .focus_within(|style| style.border(1, theme.border.mix(theme.foreground, 0.18)))
                 .children(|ui| {
                     query_changed = ui
                         .text_input(&mut self.query)
@@ -187,8 +184,8 @@ impl HistoryApp {
         };
         ui.row()
             .w_fill()
-            .px(12)
-            .pb(6)
+            .px(15)
+            .pb(5)
             .gap(8)
             .items_center()
             .children(|ui| {
@@ -212,9 +209,12 @@ impl HistoryApp {
         let mut moved = false;
         // 隐私提示是模态弹层：打开时不能抢走它的 Esc，也不能让方向键和 Enter 落到列表。
         // 右键菜单打开时，方向键和 Enter 属于菜单，列表不再处理。
-        let selecting =
-            !self.detail_open && !ui.is_dialog_open("privacy") && self.menu_row_id.is_none();
-        if selecting && ui.take_key(Key::Escape) {
+        let selecting = !header_menu
+            && !self.detail_open
+            && !ui.is_dialog_open("privacy")
+            && self.menu_row_id.is_none();
+        // 下拉菜单关闭当帧已返回 None，但它仍占用这次 Esc。
+        if selecting && ui.key_pressed(Key::Escape) {
             ui.hide_window();
         }
         if selecting && !self.items.is_empty() {
@@ -238,190 +238,21 @@ impl HistoryApp {
             }
         }
 
-        if self.items.is_empty() {
-            self.hovered_row = None;
-            self.menu_row_id = None;
-            let (title, description) = if !self.query.trim().is_empty() {
-                ("没有匹配的记录", "换个关键词试试，或清空搜索查看全部。")
-            } else if self.filter == Filter::Images {
-                ("还没有图片", "复制一张图片，它会自动出现在这里。")
-            } else if self.filter == Filter::Files {
-                ("还没有文件记录", "在资源管理器里复制文件或文件夹试试。")
-            } else if self.filter == Filter::Favorites {
-                ("还没有收藏", "在列表里点星标，常用内容会集中到这里。")
-            } else if self.filter == Filter::Pinned {
-                ("还没有置顶记录", "在列表里点置顶，重要内容会固定在最上面。")
-            } else {
-                ("还没有记录", "复制文本、图片或文件，它会自动出现在这里。")
-            };
+        ui.column().fill().px(9).children(|ui| {
             ui.column()
                 .fill()
-                .items_center()
-                .justify_center()
-                .gap(6)
+                .bg(theme.surface)
+                .rounded(15)
+                .overflow_hidden()
                 .children(|ui| {
-                    ui.icon(IconName::Clipboard)
-                        .size(30)
-                        .text_color(theme.muted_foreground);
-                    ui.text(title).font_semibold();
-                    ui.text(description).muted().text_sm();
-                });
-        } else {
-            // 只在数据变化时生成的行快照；移出再放回，避免闭包借用整个 self。
-            let rows = std::mem::take(&mut self.rows);
-            let selected = self.selected.min(rows.len() - 1);
-            let previous_hover = self.hovered_row;
-            let mut hovered_now = None;
-            let mut clicked_row = None;
-            let mut context_row = None;
-
-            let response = ui
-                .list(rows.len())
-                .row_height(ROW_HEIGHT)
-                .fill()
-                .row_key(|index| rows[index].id)
-                .show(|ui, index| {
-                    let row = &rows[index];
-                    let is_selected = index == selected;
-                    let show_actions = previous_hover == Some(row.id);
-                    let background = if is_selected {
-                        theme.background.mix(theme.accent, 0.10)
-                    } else {
-                        theme.background
-                    };
-
-                    ui.row().fill().px(10).py(1).children(|ui| {
-                        let mut container = ui
-                            .row()
-                            .fill()
-                            .rounded(9)
-                            .items_center()
-                            .pr(8)
-                            .gap(9)
-                            .bg(background);
-                        if !is_selected {
-                            container = container.hover(|style| style.bg(theme.muted));
-                        }
-
-                        let (_, row_response) = container.children_with_response(|ui| {
-                            let stripe = if is_selected {
-                                theme.accent
-                            } else {
-                                Color::hex(0).alpha(0.0)
-                            };
-                            ui.column()
-                                .w(3)
-                                .h(44)
-                                .rounded(2)
-                                .bg(stripe)
-                                .children(|_| {});
-                            row_visual(ui, row);
-                            ui.column().w_fill().min_w(0).gap(6).children(|ui| {
-                                // 首行固定高度，悬停时只收窄标题，右侧按钮不挤占第二行。
-                                ui.row()
-                                    .w_fill()
-                                    .h(theme.control_height_sm)
-                                    .items_center()
-                                    .gap(2)
-                                    .children(|ui| {
-                                        ui.text(&row.preview)
-                                            .text_size(14)
-                                            .font_semibold()
-                                            .w_fill()
-                                            .truncate()
-                                            .tooltip(&row.preview);
-                                        if show_actions {
-                                            match row_actions(ui, row) {
-                                                Some(MenuChoice::Action(next)) => {
-                                                    action = Some(next)
-                                                }
-                                                Some(MenuChoice::Detail(id)) => {
-                                                    open_detail = Some(id)
-                                                }
-                                                None => {}
-                                            }
-                                        }
-                                    });
-                                ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                    ui.text(&row.meta)
-                                        .muted()
-                                        .text_size(12)
-                                        .w_fill()
-                                        .truncate()
-                                        .tooltip(&row.meta);
-                                    ui.text(&row.time).muted().text_size(12);
-                                });
-                            });
-                        });
-
-                        if row_response.hovered() {
-                            hovered_now = Some(row.id);
-                            // 菜单在列表层级声明，避免被虚拟列表裁剪；这里只记录命中的行。
-                            if ui.input().secondary {
-                                clicked_row = Some(index);
-                                context_row = Some(row.id);
-                            }
-                        }
-                        if row_response.double_clicked()
-                            && action.is_none()
-                            && open_detail.is_none()
-                        {
-                            action = Some(Action::Paste(row.id));
-                        } else if row_response.clicked() {
-                            clicked_row = Some(index);
-                        }
-                    });
-                });
-
-            // 行内控件在取得悬停响应之前已绘制，切换时补一帧，鼠标停住也能及时更新。
-            if previous_hover != hovered_now {
-                self.hovered_row = hovered_now;
-                ui.request_repaint();
-            }
-            if let Some(index) = clicked_row {
-                self.selected = index;
-            }
-            if moved {
-                ui.scroll_to_row(&response, self.selected.min(rows.len() - 1));
-            }
-            if let Some(id) = context_row {
-                self.menu_row_id = Some(id);
-            }
-            self.rows = rows;
-
-            if let Some(id) = self.menu_row_id {
-                let target = self
-                    .rows
-                    .iter()
-                    .find(|row| row.id == id)
-                    .map(|row| MenuTarget {
-                        id: row.id,
-                        kind: row.kind,
-                        can_preview: row.can_preview,
-                        pinned: row.pinned,
-                        favorite: row.favorite,
-                    });
-                if let Some(target) = target {
-                    match ui
-                        .context_menu(&response)
-                        .children(|ui| item_menu::items(ui, target, true))
-                    {
-                        Some(Some(choice)) => {
-                            self.menu_row_id = None;
-                            match choice {
-                                MenuChoice::Action(next) => action = Some(next),
-                                MenuChoice::Detail(id) => open_detail = Some(id),
-                            }
-                        }
-                        Some(None) => {}
-                        // 点击外部、Esc 或列表刷新后菜单已关闭。
-                        None => self.menu_row_id = None,
+                    let choice = self.history_panel(ui, moved);
+                    match choice {
+                        Some(MenuChoice::Action(next)) => action = Some(next),
+                        Some(MenuChoice::Detail(id)) => open_detail = Some(id),
+                        None => {}
                     }
-                } else {
-                    self.menu_row_id = None;
-                }
-            }
-        }
+                });
+        });
 
         self.footer(ui);
 
@@ -600,7 +431,7 @@ impl HistoryApp {
                     ui.text("数据库未加密，只存在这台电脑上，既不上传也不写入日志。")
                         .muted()
                         .text_sm();
-                    ui.text("复制敏感内容前，先用托盘菜单或标题栏的暂停按钮停止记录；随时可以删除单条或清空历史。")
+                    ui.text("复制敏感内容前，可在托盘或标题栏「更多」中暂停记录。你可以随时删除单条或清空历史。")
                         .muted()
                         .text_sm();
                     ui.row().w_fill().children(|ui| {
@@ -627,111 +458,284 @@ impl HistoryApp {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui<'_>) {
+    fn history_panel(&mut self, ui: &mut Ui<'_>, moved: bool) -> Option<MenuChoice> {
         let theme = ui.theme();
-        let narrow = ui.window_size().0 < 400.0;
+        let mut choice = None;
+        if self.items.is_empty() {
+            self.hovered_row = None;
+            self.menu_row_id = None;
+            let (title, description) = if !self.query.trim().is_empty() {
+                ("没有匹配的记录", "换个关键词试试，或清空搜索查看全部。")
+            } else if self.filter == Filter::Images {
+                ("还没有图片", "复制一张图片，它会自动出现在这里。")
+            } else if self.filter == Filter::Files {
+                ("还没有文件记录", "在资源管理器里复制文件或文件夹试试。")
+            } else if self.filter == Filter::Favorites {
+                ("还没有收藏", "在列表里点星标，常用内容会集中到这里。")
+            } else if self.filter == Filter::Pinned {
+                ("还没有置顶记录", "在列表里点置顶，重要内容会固定在最上面。")
+            } else {
+                ("还没有记录", "复制文本、图片或文件，它会自动出现在这里。")
+            };
+            ui.column()
+                .fill()
+                .items_center()
+                .justify_center()
+                .gap(6)
+                .children(|ui| {
+                    ui.icon(IconName::Clipboard)
+                        .size(30)
+                        .text_color(theme.muted_foreground);
+                    ui.text(title).font_semibold();
+                    ui.text(description).muted().text_sm();
+                });
+        } else {
+            // 只在数据变化时生成的行快照；移出再放回，避免闭包借用整个 self。
+            let rows = std::mem::take(&mut self.rows);
+            let selected = self.selected.min(rows.len() - 1);
+            let previous_hover = self.hovered_row;
+            let mut hovered_now = None;
+            let mut clicked_row = None;
+            let mut context_row = None;
+
+            let response = ui
+                .list(rows.len())
+                .row_height(ROW_HEIGHT)
+                .fill()
+                .row_key(|index| rows[index].id)
+                .show(|ui, index| {
+                    let row = &rows[index];
+                    let is_selected = index == selected;
+                    let show_actions = previous_hover == Some(row.id);
+                    let background = if is_selected {
+                        if theme.is_dark() {
+                            theme.surface.mix(theme.accent, 0.14)
+                        } else {
+                            theme.muted
+                        }
+                    } else {
+                        theme.surface
+                    };
+
+                    ui.stack().fill().px(5).py(2).children(|ui| {
+                        let mut container = ui
+                            .row()
+                            .fill()
+                            .rounded(11)
+                            .items_center()
+                            .px(9)
+                            .gap(12)
+                            .bg(background);
+                        if !is_selected {
+                            container = container
+                                .hover(|style| style.bg(theme.surface.mix(theme.accent, 0.045)));
+                        }
+
+                        let (_, row_response) = container.children_with_response(|ui| {
+                            row_visual(ui, row);
+                            ui.column().w_fill().min_w(0).gap(6).children(|ui| {
+                                // 首行固定高度，悬停时只收窄标题，右侧按钮不挤占第二行。
+                                ui.row()
+                                    .w_fill()
+                                    .h(theme.control_height_sm)
+                                    .items_center()
+                                    .gap(2)
+                                    .children(|ui| {
+                                        let title = ui
+                                            .text(&row.preview)
+                                            .text_size(14)
+                                            .w_fill()
+                                            .truncate()
+                                            .tooltip(&row.preview);
+                                        match row.icon.0 {
+                                            IconName::Terminal | IconName::Code => {
+                                                title.mono();
+                                            }
+                                            _ if row.kind != ItemKind::Text => {
+                                                title.font_semibold();
+                                            }
+                                            _ => {
+                                                title.font_medium();
+                                            }
+                                        }
+                                        if show_actions {
+                                            choice = row_actions(ui, row);
+                                        }
+                                    });
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                    ui.text(&row.meta).muted().text_size(12).w_fill().truncate();
+                                    ui.text(&row.time).muted().text_size(12);
+                                });
+                            });
+                        });
+
+                        if index > 0
+                            && !is_selected
+                            && index - 1 != selected
+                            && !show_actions
+                            && previous_hover != Some(rows[index - 1].id)
+                        {
+                            ui.column().w_fill().pl(63).pr(10).children(|ui| {
+                                ui.column()
+                                    .w_fill()
+                                    .h(1)
+                                    .bg(theme.border.alpha(0.72))
+                                    .children(|_| {});
+                            });
+                        }
+                        if row_response.hovered() {
+                            hovered_now = Some(row.id);
+                            // 菜单在列表层级声明，避免被虚拟列表裁剪；这里只记录命中的行。
+                            if ui.input().secondary {
+                                clicked_row = Some(index);
+                                context_row = Some(row.id);
+                            }
+                        }
+                        if row_response.double_clicked() && choice.is_none() {
+                            choice = Some(MenuChoice::Action(Action::Paste(row.id)));
+                        } else if row_response.clicked() {
+                            clicked_row = Some(index);
+                        }
+                    });
+                });
+
+            // 行内控件在取得悬停响应之前已绘制，切换时补一帧，鼠标停住也能及时更新。
+            if previous_hover != hovered_now {
+                self.hovered_row = hovered_now;
+                ui.request_repaint();
+            }
+            if let Some(index) = clicked_row {
+                self.selected = index;
+            }
+            if moved {
+                ui.scroll_to_row(&response, self.selected.min(rows.len() - 1));
+            }
+            if let Some(id) = context_row {
+                self.menu_row_id = Some(id);
+            }
+            self.rows = rows;
+
+            if let Some(id) = self.menu_row_id {
+                let target = self
+                    .rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map(|row| MenuTarget {
+                        id: row.id,
+                        kind: row.kind,
+                        can_preview: row.can_preview,
+                        pinned: row.pinned,
+                        favorite: row.favorite,
+                    });
+                if let Some(target) = target {
+                    match ui
+                        .context_menu(&response)
+                        .children(|ui| item_menu::items(ui, target, true))
+                    {
+                        Some(Some(next)) => {
+                            self.menu_row_id = None;
+                            choice = Some(next);
+                        }
+                        Some(None) => {}
+                        // 点击外部、Esc 或列表刷新后菜单已关闭。
+                        None => self.menu_row_id = None,
+                    }
+                } else {
+                    self.menu_row_id = None;
+                }
+            }
+        }
+
+        choice
+    }
+
+    /// 返回菜单是否正在接收输入，避免列表同时响应菜单按键。
+    fn header(&mut self, ui: &mut Ui<'_>) -> bool {
+        let mut menu_open = false;
         ui.row()
             .w_fill()
             .drag_window()
-            .px(13)
-            .h(42)
-            .gap(5)
+            .px(17)
+            .h(46)
+            .gap(7)
             .items_center()
             .children(|ui| {
-                ui.image(super::brand::icon()).size(25, 25).alt("ClipShelf");
+                super::brand::title_mark(ui);
                 ui.text("ClipShelf")
-                    .text_size(15)
+                    .text_size(16)
                     .font_semibold()
                     .tooltip(format_args!("{} 呼出", self.shortcut));
-                // 用一个小圆形容器代替「●」文本，避免读屏把装饰字符念出来。
-                let (dot, label) = if self.paused {
-                    (theme.warning, "已暂停")
-                } else {
-                    (theme.success, "监听中")
-                };
-                ui.column().w(7).h(7).rounded(4).bg(dot).children(|_| {});
-                if !narrow {
-                    ui.text(label).muted().text_sm();
-                }
-
-                ui.spacer();
-
-                let on_top = self.always_on_top;
-                let fixed = ui
-                    .button(if on_top {
-                        "取消固定窗口"
-                    } else {
-                        "固定窗口在最前"
-                    })
-                    .icon(IconName::Pin)
-                    .icon_only()
-                    .small();
-                let fixed = if on_top {
-                    fixed.primary()
-                } else {
-                    fixed.ghost()
-                };
-                if fixed
-                    .aria_label(if on_top {
-                        "取消固定窗口"
-                    } else {
-                        "固定窗口在最前"
-                    })
-                    .tooltip(if on_top {
-                        "取消固定窗口"
-                    } else {
-                        "固定窗口在最前"
-                    })
-                    .clicked()
-                {
-                    self.toggle_always_on_top(ui);
-                }
-                if ui
-                    .button(if self.paused {
-                        "恢复记录"
-                    } else {
-                        "暂停记录"
-                    })
-                    .icon(if self.paused {
-                        IconName::Play
-                    } else {
-                        IconName::Pause
-                    })
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .aria_label(if self.paused {
-                        "恢复记录"
-                    } else {
-                        "暂停记录"
-                    })
-                    .tooltip(if self.paused {
-                        "恢复记录"
-                    } else {
-                        "暂停记录"
-                    })
-                    .clicked()
+                if self.paused
+                    && ui
+                        .button("已暂停")
+                        .icon(IconName::Play)
+                        .small()
+                        .ghost()
+                        .tooltip("恢复记录")
+                        .clicked()
                 {
                     self.toggle_pause();
                 }
-                if ui
-                    .button("设置")
-                    .icon(IconName::Settings)
+                ui.spacer();
+                let label = if self.always_on_top {
+                    "取消固定窗口"
+                } else {
+                    "固定窗口在最前"
+                };
+                let pin = ui.button(label).icon(IconName::Pin).icon_only().small();
+                let pin = if self.always_on_top {
+                    pin.primary()
+                } else {
+                    pin.ghost()
+                };
+                if pin.aria_label(label).tooltip(label).clicked() {
+                    self.toggle_always_on_top(ui);
+                }
+                let more = ui
+                    .button("更多")
+                    .icon(IconName::More)
                     .icon_only()
                     .small()
                     .ghost()
-                    .aria_label("设置")
-                    .tooltip("设置")
-                    .clicked()
-                {
-                    self.request_settings();
-                }
-                ui.column().w(1).h(14).bg(theme.border).children(|_| {});
-                self.window_controls(ui);
+                    .aria_label("更多")
+                    .tooltip("更多")
+                    .response();
+                menu_open = ui
+                    .dropdown_menu(&more)
+                    .align(Align::End)
+                    .children(|ui| {
+                        let (label, icon) = if self.paused {
+                            ("恢复记录", IconName::Play)
+                        } else {
+                            ("暂停记录", IconName::Pause)
+                        };
+                        if ui.menu_item(label).icon(icon).clicked() {
+                            self.toggle_pause();
+                        }
+                        if ui.menu_item("设置").icon(IconName::Settings).clicked() {
+                            self.request_settings();
+                        }
+                        ui.menu_separator();
+                        if ui.menu_item("最小化").icon(IconName::Minus).clicked() {
+                            ui.minimize_window();
+                        }
+                        let maximized = ui.window_maximized();
+                        let (label, icon) = if maximized {
+                            ("还原", IconName::WindowRestore)
+                        } else {
+                            ("最大化", IconName::WindowMaximize)
+                        };
+                        if ui.menu_item(label).icon(icon).clicked() {
+                            ui.set_window_maximized(!maximized);
+                        }
+                    })
+                    .is_some();
+                self.close_button(ui);
             });
+        menu_open
     }
 
-    /// 最小化、最大化/还原和关闭到托盘，历史页与设置页共用。
+    /// 设置页保留完整的窗口控制组。
     pub(crate) fn window_controls(&mut self, ui: &mut Ui<'_>) {
         if ui
             .button("最小化")
@@ -764,6 +768,10 @@ impl HistoryApp {
         {
             ui.set_window_maximized(!maximized);
         }
+        self.close_button(ui);
+    }
+
+    fn close_button(&mut self, ui: &mut Ui<'_>) {
         if ui
             .button("关闭到托盘")
             .icon(IconName::Close)
@@ -780,45 +788,28 @@ impl HistoryApp {
 
     fn footer(&mut self, ui: &mut Ui<'_>) {
         let feedback = !matches!(self.status.as_str(), "监听中" | "已暂停记录" | "");
-        let compact = feedback && (ui.window_size().0 < 560.0 || self.status.chars().count() > 18);
-        ui.separator();
         ui.row()
             .w_fill()
-            .px(13)
-            .h(34)
-            .gap(5)
-            .items_center()
+            .h(35)
+            .px(14)
+            .center()
+            .gap(15)
             .children(|ui| {
                 if feedback {
                     ui.text(&self.status)
-                        .muted()
                         .text_sm()
+                        .muted()
                         .w_fill()
                         .truncate()
                         .tooltip(&self.status);
                 } else {
-                    ui.kbd("↑");
-                    ui.kbd("↓");
-                    ui.text("选择").muted().text_sm();
-                    ui.spacer();
-                }
-                if !compact {
-                    ui.kbd("Enter");
-                    ui.text("复制").muted().text_sm();
-                    if !feedback {
-                        ui.spacer();
-                    }
-                    if ui.window_size().0 >= 400.0 {
-                        ui.kbd("Ctrl");
-                        ui.kbd("Enter");
-                        ui.text("详情").muted().text_sm();
-                        if !feedback {
-                            ui.spacer();
-                        }
+                    ui.text("↑ ↓  选择").muted().text_size(11);
+                    ui.text("Enter  复制").muted().text_size(11);
+                    if ui.window_size().0 >= 400. {
+                        ui.text("Ctrl + Enter  详情").muted().text_size(11);
                     }
                 }
-                ui.kbd("Esc");
-                ui.text("隐藏").muted().text_sm();
+                ui.text("Esc  隐藏").muted().text_size(11);
             });
     }
 }
