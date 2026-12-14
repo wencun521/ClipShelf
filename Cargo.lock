@@ -525,6 +525,7 @@ dependencies = [
  "rusqlite",
  "sha2",
  "tauri-winres",
+ "tempfile",
  "windows 0.101.0",
 ]
 

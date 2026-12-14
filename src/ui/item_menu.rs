@@ -10,6 +10,7 @@ use crate::domain::ItemKind;
 pub(crate) struct MenuTarget {
     pub(crate) id: i64,
     pub(crate) kind: ItemKind,
+    pub(crate) can_preview: bool,
     pub(crate) pinned: bool,
     pub(crate) favorite: bool,
 }
@@ -67,6 +68,9 @@ pub(crate) fn items(ui: &mut Ui<'_>, target: MenuTarget, with_detail: bool) -> O
     }
     if with_detail && ui.menu_item("详情").icon(IconName::Eye).clicked() {
         choice = Some(MenuChoice::Detail(target.id));
+    }
+    if target.can_preview && ui.menu_item("预览").icon(IconName::Expand).clicked() {
+        choice = Some(MenuChoice::Action(Action::Preview(target.id)));
     }
     match target.kind {
         ItemKind::Image => {

@@ -18,7 +18,7 @@ use crate::infrastructure::database::{self, Reply, Scope, Stats};
 use crate::infrastructure::windows::autostart;
 use crate::infrastructure::windows::clipboard;
 use crate::infrastructure::windows::paste::{PendingPaste, Target};
-use crate::infrastructure::windows::shell_icon;
+use crate::infrastructure::windows::{preview, shell_icon};
 use crate::session::{Session, fmt_relative_time};
 
 pub const APP_ID: &str = "com.local.clipboard-history";
@@ -85,6 +85,7 @@ pub(crate) struct RowView {
     pub(crate) id: i64,
     pub(crate) kind: ItemKind,
     pub(crate) preview: String,
+    pub(crate) can_preview: bool,
     pub(crate) icon: (cpui::IconName, Option<cpui::Color>),
     pub(crate) meta: String,
     pub(crate) pinned: bool,
@@ -115,9 +116,11 @@ impl RowView {
             ItemKind::Text => crate::ui::content_icon::classify(&preview),
         };
         let time = fmt_relative_time(item.last_copied_at);
+        let can_preview = preview::available(item);
         let kind_label = match item.kind {
             ItemKind::Text => crate::ui::content_icon::label(&preview).to_string(),
             ItemKind::Image => "图片".to_string(),
+            ItemKind::Files if can_preview && file_paths.len() == 1 => "图片文件".to_string(),
             ItemKind::Files => format!("{} 个文件（夹）", file_paths.len()),
         };
         let size_label = match item.kind {
@@ -134,6 +137,7 @@ impl RowView {
             kind: item.kind,
             icon: (icon, tint),
             preview,
+            can_preview,
             meta,
             pinned: item.is_pinned,
             favorite: item.is_favorite,
@@ -162,6 +166,7 @@ pub(crate) enum Action {
     CopyPath(i64),
     /// 用系统保存对话框把图片另存为 PNG。
     SaveImage(i64),
+    Preview(i64),
     /// 在资源管理器中定位文件或打开所在文件夹。
     RevealFiles(i64),
     Pin(i64, bool),
@@ -216,6 +221,7 @@ pub struct HistoryApp {
     pub(crate) detail_item: Option<HistoryItem>,
     /// 图片记录详情里的大图，打开详情时解码一次。
     pub(crate) detail_bitmap: Option<Bitmap>,
+    previews: preview::PreviewFiles,
     pub(crate) detail_time: String,
     pub(crate) detail_chars: usize,
     pub(crate) detail_lines: usize,
@@ -299,6 +305,7 @@ impl HistoryApp {
             paused: false,
             detail_item: None,
             detail_bitmap: None,
+            previews: Default::default(),
             detail_time: String::new(),
             detail_chars: 0,
             detail_lines: 0,
@@ -535,6 +542,15 @@ impl HistoryApp {
                     }
                     Err(err) => self.status = format!("写回失败：{err}"),
                 }
+            }
+            Action::Preview(id) => {
+                let Some(item) = self.load_full_item(id) else {
+                    return;
+                };
+                self.status = match self.previews.open(&item) {
+                    Ok(()) => "已请求系统打开图片".into(),
+                    Err(err) => format!("预览失败：{err}"),
+                };
             }
             Action::SaveImage(id) => {
                 let Some(item) = self.load_full_item(id) else {

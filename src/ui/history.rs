@@ -396,6 +396,7 @@ impl HistoryApp {
                     .map(|row| MenuTarget {
                         id: row.id,
                         kind: row.kind,
+                        can_preview: row.can_preview,
                         pinned: row.pinned,
                         favorite: row.favorite,
                     });
@@ -554,6 +555,7 @@ impl HistoryApp {
                         let menu_target = MenuTarget {
                             id: item.id,
                             kind: item.kind,
+                            can_preview: crate::infrastructure::windows::preview::available(item),
                             pinned: item.is_pinned,
                             favorite: item.is_favorite,
                         };
