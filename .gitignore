@@ -2,6 +2,10 @@
 /target/
 **/*.rs.bk
 
+# Local design notes (kept on disk, not published)
+/docs/*.md
+/docs/**/*.md
+
 # Local tooling
 .idea/
 .vscode/

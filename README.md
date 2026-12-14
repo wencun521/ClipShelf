@@ -92,20 +92,6 @@ cargo run --release
 - 本地副本 [vendor/cpui-desktop](vendor/cpui-desktop)：托盘右键改为应用自绘菜单
 - `build.rs` 用 tauri-winres 把品牌图标写入 exe
 
-## 项目文档
-
-| 文档 | 内容 |
-| --- | --- |
-| [产品需求](docs/requirements.md) | 功能范围、业务规则、非功能需求与验收标准 |
-| [技术架构](docs/architecture.md) | 线程、存储、Windows 集成与错误处理 |
-| [MVP 计划](docs/mvp-plan.md) | 阶段进度、测试矩阵与实机验证记录 |
-| [界面设计](docs/ui-design.md) | 单列面板、详情抽屉、设置页与托盘菜单 |
-| [CPUI 开发指南](docs/cpui-development.md) | 组件用法、即时模式约定与回归清单 |
-| [Winc 界面调研](docs/winc-ui-notes.md) | 启动、标题栏、主题与面板的取舍 |
-| [界面美化与性能方案](docs/ui-performance-plan.md) | 视觉规范、性能预算与对比方法 |
-| [品牌规范](docs/brand/brand-guidelines.md) | 应用图标、色彩与字号 |
-| [ADR 0001](docs/decisions/0001-technology-stack.md) · [0002](docs/decisions/0002-write-back-and-counting.md) · [0003](docs/decisions/0003-ui-layout-and-detail-sheet.md) | 技术栈、写回计数与界面布局决策 |
-
 ## 开发与验证
 
 ```powershell
@@ -120,7 +106,7 @@ $env:CLIPBOARD_HISTORY_DB = Join-Path $env:TEMP ("clipboard-ui-" + [guid]::NewGu
 cargo run --locked --release
 ```
 
-> ClipShelf 目前是早期预览版：Windows 10、高 DPI 和 10,000 条记录的性能仍在验证。已知限制见上方「当前边界」，详细验收记录在 [MVP 计划](docs/mvp-plan.md)。
+> ClipShelf 目前是早期预览版：Windows 10、高 DPI 和 10,000 条记录的性能仍在验证。已知限制见上方「当前边界」。
 
 ## 致谢
 
