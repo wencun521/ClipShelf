@@ -1,4 +1,4 @@
-//! 仅在用户双击时向呼出前的窗口发送一次粘贴。目标失效时保留剪贴板供手动粘贴。
+//! 用户请求粘贴时向呼出前的窗口发送一次粘贴。目标失效时保留剪贴板供手动粘贴。
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use cpui::Waker;
@@ -7,8 +7,30 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_V,
 };
+
+pub(crate) enum ShortcutState {
+    Held,
+    Released,
+    FocusLost,
+}
+
+pub(crate) fn keyboard_shortcut_state() -> ShortcutState {
+    let mut process = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
+        if process != std::process::id() {
+            ShortcutState::FocusLost
+        } else if GetAsyncKeyState(VK_SHIFT.0.into()) < 0
+            || GetAsyncKeyState(VK_RETURN.0.into()) < 0
+        {
+            ShortcutState::Held
+        } else {
+            ShortcutState::Released
+        }
+    }
+}
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
     GUI_CARETBLINKING, IsIconic, IsWindowVisible, SetForegroundWindow,

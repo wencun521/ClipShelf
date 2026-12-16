@@ -192,6 +192,22 @@ impl Session {
         }
     }
 
+    pub fn excluded_apps(&self) -> Result<Vec<String>, String> {
+        match self.call(|reply| Command::ExcludedApps { reply })? {
+            Reply::ExcludedApps(apps) => Ok(apps),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn set_app_excluded(&self, path: String, excluded: bool) -> Result<Vec<String>, String> {
+        match self.call(|reply| Command::SetAppExcluded { path, excluded, reply })? {
+            Reply::ExcludedApps(apps) => Ok(apps),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
     /// 把现有记录迁移到新位置并立即切换到新数据库。
     pub fn move_database(&self, target: &Path) -> Result<(), String> {
         match self.call(|reply| Command::MoveDatabase {

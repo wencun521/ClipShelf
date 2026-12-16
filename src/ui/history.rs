@@ -1,12 +1,14 @@
 //! 历史窗口：搜索、筛选、列表、详情抽屉与清空确认。
 
 use std::path::Path;
+use std::time::Duration;
 
 use cpui::{Color, IconName, Key, Ui};
 
 use crate::app::{Action, Filter, HistoryApp, RowView};
 use crate::domain::ItemKind;
 use crate::infrastructure::database::Stats;
+use crate::infrastructure::windows::paste::{self, ShortcutState};
 use crate::infrastructure::windows::shell_icon;
 use crate::ui::item_menu::{self, MenuChoice, MenuTarget};
 
@@ -231,13 +233,17 @@ impl HistoryApp {
         let mut moved = false;
         // 隐私提示是模态弹层：打开时不能抢走它的 Esc，也不能让方向键和 Enter 落到列表。
         // 右键菜单打开时，方向键和 Enter 属于菜单，列表不再处理。
-        let selecting =
-            !self.detail_open && !ui.is_dialog_open("privacy") && self.menu_row_id.is_none();
-        if selecting && ui.take_key(Key::Escape) {
+        let selecting = !self.detail_open
+            && !self.privacy_pending
+            && !ui.is_dialog_open("privacy")
+            && self.menu_row_id.is_none();
+        let escape = selecting && ui.take_key(Key::Escape);
+        if escape {
             ui.hide_window();
         }
-        if selecting && !self.items.is_empty() {
+        if selecting && !escape && !self.items.is_empty() {
             let command = ui.input().command;
+            let shift = ui.input().shift;
             let last = self.items.len() - 1;
             if ui.take_key(Key::Down) {
                 self.selected = (self.selected + 1).min(last);
@@ -247,14 +253,28 @@ impl HistoryApp {
                 self.selected = self.selected.saturating_sub(1);
                 moved = true;
             }
-            if ui.take_key(Key::Enter) {
+            if ui.take_key(Key::Enter) && self.keyboard_paste.is_none() {
                 let id = self.items[self.selected.min(last)].id;
                 if command {
                     open_detail = Some(id);
+                } else if shift {
+                    self.keyboard_paste = Some(id);
                 } else {
                     action = Some(Action::Copy(id));
                 }
             }
+            if let Some(id) = self.keyboard_paste {
+                match paste::keyboard_shortcut_state() {
+                    ShortcutState::Held => ui.request_repaint_after(Duration::from_millis(25)),
+                    ShortcutState::Released => {
+                        self.keyboard_paste = None;
+                        action = Some(Action::Paste(id));
+                    }
+                    ShortcutState::FocusLost => self.keyboard_paste = None,
+                }
+            }
+        } else {
+            self.keyboard_paste = None;
         }
 
         if self.items.is_empty() {
@@ -424,6 +444,7 @@ impl HistoryApp {
                         can_preview: row.can_preview,
                         pinned: row.pinned,
                         favorite: row.favorite,
+                        has_source: row.source_exe.is_some(),
                     });
                 if let Some(target) = target {
                     match ui
@@ -586,6 +607,7 @@ impl HistoryApp {
                             can_preview: crate::infrastructure::windows::preview::available(item),
                             pinned: item.is_pinned,
                             favorite: item.is_favorite,
+                            has_source: item.source_exe.is_some(),
                         };
                         if let Some(Some(choice)) = ui
                             .dropdown_menu(&more)
@@ -809,7 +831,8 @@ impl HistoryApp {
 
     fn footer(&mut self, ui: &mut Ui<'_>) {
         let feedback = !matches!(self.status.as_str(), "监听中" | "已暂停记录" | "");
-        let compact = feedback && (ui.window_size().0 < 560.0 || self.status.chars().count() > 18);
+        let width = ui.window_size().0;
+        let compact = feedback && (width < 620.0 || self.status.chars().count() > 18);
         ui.separator();
         ui.row()
             .w_fill()
@@ -826,10 +849,12 @@ impl HistoryApp {
                         .truncate()
                         .tooltip(&self.status);
                 } else {
-                    ui.kbd("↑");
-                    ui.kbd("↓");
-                    ui.text("选择").muted().text_sm();
-                    ui.spacer();
+                    if width >= 400.0 {
+                        ui.kbd("↑");
+                        ui.kbd("↓");
+                        ui.text("选择").muted().text_sm();
+                        ui.spacer();
+                    }
                 }
                 if !compact {
                     ui.kbd("Enter");
@@ -837,7 +862,12 @@ impl HistoryApp {
                     if !feedback {
                         ui.spacer();
                     }
-                    if ui.window_size().0 >= 400.0 {
+                    ui.kbd("Shift+Enter");
+                    ui.text("粘贴").muted().text_sm();
+                    if !feedback {
+                        ui.spacer();
+                    }
+                    if width >= 520.0 {
                         ui.kbd("Ctrl");
                         ui.kbd("Enter");
                         ui.text("详情").muted().text_sm();

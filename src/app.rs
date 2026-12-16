@@ -77,6 +77,7 @@ impl Filter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     Shortcut,
+    ExcludedApps,
     Capacity,
     Storage,
     Startup,
@@ -170,6 +171,7 @@ pub(crate) enum Action {
     RevealFiles(i64),
     Pin(i64, bool),
     Favorite(i64, bool),
+    ExcludeSource(i64),
     Delete(i64),
     Clear,
 }
@@ -184,6 +186,8 @@ pub struct HistoryApp {
     pub(crate) capturing_shortcut: bool,
     capture_restore: bool,
     pub(crate) settings_section: SettingsSection,
+    pub(crate) excluded_apps: Vec<String>,
+    pub(crate) excluded_apps_status: String,
     /// 设置页展示的容量上限与改动反馈。
     pub(crate) capacity: i64,
     pub(crate) capacity_status: String,
@@ -229,6 +233,7 @@ pub struct HistoryApp {
     pub(crate) hovered_row: Option<i64>,
     dirty: bool,
     paste_target: Option<Target>,
+    pub(crate) keyboard_paste: Option<i64>,
     pending_paste: Option<PendingPaste>,
     /// 窗口固定时的双击粘贴不隐藏面板，等待逻辑按「已隐藏」处理。
     paste_keeps_open: bool,
@@ -272,6 +277,8 @@ impl HistoryApp {
             capturing_shortcut: false,
             capture_restore: false,
             settings_section: SettingsSection::Shortcut,
+            excluded_apps: Vec::new(),
+            excluded_apps_status: String::new(),
             capacity: database::DEFAULT_CAPACITY,
             capacity_status: String::new(),
             autostart: false,
@@ -308,6 +315,7 @@ impl HistoryApp {
             hovered_row: None,
             dirty: true,
             paste_target: Target::capture(),
+            keyboard_paste: None,
             pending_paste: None,
             paste_keeps_open: false,
             hide_requested: false,
@@ -594,6 +602,18 @@ impl HistoryApp {
                     Err(err) => self.status = err,
                 }
             }
+            Action::ExcludeSource(id) => {
+                let path = self
+                    .detail_item
+                    .as_ref()
+                    .filter(|item| item.id == id)
+                    .or_else(|| self.items.iter().find(|item| item.id == id))
+                    .and_then(|item| item.source_exe.clone());
+                if let Some(path) = path {
+                    self.set_app_excluded(path, true);
+                    self.status.clone_from(&self.excluded_apps_status);
+                }
+            }
             Action::Delete(id) => match self.session.delete(id) {
                 Ok(affected) => {
                     self.status = if affected > 0 {
@@ -644,6 +664,7 @@ impl HistoryApp {
         }
         // 每次呼出都刷新相对时间和最新记录。
         self.paste_target = Target::capture();
+        self.keyboard_paste = None;
         self.pending_paste = None;
         self.paste_keeps_open = false;
         self.menu_row_id = None;
@@ -672,6 +693,7 @@ impl HistoryApp {
 
     fn toggle_window(&mut self, app: &mut AppControl<'_>) {
         if app.is_window_visible(Window::MAIN) {
+            self.keyboard_paste = None;
             self.dismiss_detail();
             self.cancel_capture();
             app.hide_window(Window::MAIN);
@@ -688,6 +710,7 @@ impl HistoryApp {
     }
 
     pub(crate) fn hide_to_tray(&mut self) {
+        self.keyboard_paste = None;
         self.hide_requested = true;
         if let Some(waker) = &self.waker {
             waker.wake();
@@ -695,6 +718,7 @@ impl HistoryApp {
     }
 
     pub(crate) fn request_settings(&mut self, ui: &mut Ui<'_>) {
+        self.keyboard_paste = None;
         self.dismiss_detail();
         self.menu_row_id = None;
         self.shortcut_status.clear();
@@ -702,6 +726,11 @@ impl HistoryApp {
         self.autostart_status.clear();
         self.appearance_status.clear();
         self.storage_status.clear();
+        self.excluded_apps_status.clear();
+        match self.session.excluded_apps() {
+            Ok(apps) => self.excluded_apps = apps,
+            Err(err) => self.excluded_apps_status = format!("读取排除列表失败：{err}"),
+        }
         self.storage_path = database::db_path().display().to_string();
         self.storage_locked = database::path_is_overridden();
         self.capacity = self
@@ -724,6 +753,20 @@ impl HistoryApp {
             .icon(crate::ui::brand::icon().clone())
             .app_id(APP_ID);
         ui.open_window(Window::named(SETTINGS_WINDOW), options);
+    }
+
+    pub(crate) fn set_app_excluded(&mut self, path: String, excluded: bool) {
+        self.excluded_apps_status = match self.session.set_app_excluded(path, excluded) {
+            Ok(apps) => {
+                self.excluded_apps = apps;
+                if excluded {
+                    "已排除该应用".into()
+                } else {
+                    "已恢复记录该应用".into()
+                }
+            }
+            Err(err) => format!("保存排除列表失败：{err}"),
+        };
     }
 
     /// 录制阶段先取消全局注册，避免新组合键被旧快捷键抢先处理。

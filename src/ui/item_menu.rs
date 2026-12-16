@@ -13,6 +13,7 @@ pub(crate) struct MenuTarget {
     pub(crate) can_preview: bool,
     pub(crate) pinned: bool,
     pub(crate) favorite: bool,
+    pub(crate) has_source: bool,
 }
 
 /// 菜单选择；详情不是 `Action`，由调用方打开抽屉。
@@ -116,6 +117,14 @@ pub(crate) fn items(ui: &mut Ui<'_>, target: MenuTarget, with_detail: bool) -> O
         .clicked()
     {
         choice = Some(MenuChoice::Action(Action::Pin(target.id, !target.pinned)));
+    }
+    if target.has_source
+        && ui
+            .menu_item("不记录此来源应用")
+            .icon(IconName::Pause)
+            .clicked()
+    {
+        choice = Some(MenuChoice::Action(Action::ExcludeSource(target.id)));
     }
 
     // 危险

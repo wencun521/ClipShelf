@@ -1,5 +1,7 @@
 //! 设置页：左侧分类导航，右侧设置区。
 
+use std::path::Path;
+
 use cpui::{Appearance, FileDialog, FileDialogOutcome, IconName, Key, KeyCode, Shortcut, Ui};
 
 use crate::app::{Action, CAPACITY_MAX, CAPACITY_MIN, HistoryApp, SettingsSection};
@@ -69,6 +71,8 @@ impl HistoryApp {
         let (mut save_capacity, mut toggle_autostart) = (false, false);
         let mut save_appearance = false;
         let (mut pick_folder, mut reset_location) = (false, false);
+        let mut pick_excluded_app = false;
+        let mut remove_excluded_app = None;
 
         let narrow = ui.window_size().0 < 520.0;
         ui.row().w_fill().fill().children(|ui| {
@@ -84,6 +88,8 @@ impl HistoryApp {
                         ui.sidebar_label("设置");
                         ui.sidebar_item(&mut section, SettingsSection::Shortcut, "快捷键")
                             .icon(IconName::Keyboard);
+                        ui.sidebar_item(&mut section, SettingsSection::ExcludedApps, "应用排除")
+                            .icon(IconName::Pause);
                         ui.sidebar_item(&mut section, SettingsSection::Capacity, "容量")
                             .icon(IconName::Database);
                         ui.sidebar_item(&mut section, SettingsSection::Storage, "存储")
@@ -167,6 +173,44 @@ impl HistoryApp {
                                 ui.spacer();
                                 ui.text("默认 Ctrl+Shift+V").muted().text_sm();
                             });
+
+                            ui.text("历史列表中按 Shift+Enter 可粘贴到原窗口。")
+                                .muted()
+                                .text_sm();
+                        }
+                        SettingsSection::ExcludedApps => {
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                ui.text("应用排除").text_size(18).font_semibold();
+                                ui.spacer();
+                                if ui.button("添加应用…").small().outline().clicked() {
+                                    pick_excluded_app = true;
+                                }
+                            });
+                            ui.text("跳过这些应用之后复制的内容。也可以在历史记录的右键菜单中添加来源应用。")
+                                .muted()
+                                .text_sm();
+                            if self.excluded_apps.is_empty() {
+                                ui.text("还没有排除任何应用").muted().text_sm();
+                            }
+                            for (index, path) in self.excluded_apps.iter().enumerate() {
+                                let name = Path::new(path).file_stem().and_then(|name| name.to_str())
+                                    .unwrap_or(path);
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.column().w_fill().gap(3).children(|ui| {
+                                        ui.text(name).w_fill().truncate().font_semibold();
+                                        ui.text(path).w_fill().truncate().muted().text_sm().tooltip(path);
+                                    });
+                                    if ui.button("移除").small().ghost()
+                                        .aria_label(format_args!("恢复记录 {name}"))
+                                        .clicked()
+                                    {
+                                        remove_excluded_app = Some(index);
+                                    }
+                                });
+                            }
+                            if !self.excluded_apps_status.is_empty() {
+                                ui.text(&self.excluded_apps_status).text_sm().text_color(theme.accent);
+                            }
                         }
                         SettingsSection::Capacity => {
                             ui.text("容量").text_size(18).font_semibold();
@@ -372,9 +416,41 @@ impl HistoryApp {
         self.capacity = capacity;
         self.appearance = appearance;
 
+        if let Some(path) = remove_excluded_app
+            .and_then(|index| self.excluded_apps.get(index))
+            .cloned()
+        {
+            self.set_app_excluded(path, false);
+        }
+        if pick_excluded_app {
+            ui.show_file_dialog(
+                "excluded-app",
+                FileDialog::open_file()
+                    .title("选择要排除的应用")
+                    .filter("应用程序", &["exe"]),
+            );
+        }
+        match ui.file_dialog_outcome("excluded-app") {
+            Some(FileDialogOutcome::Chosen([path])) => {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    && let Some(path) = path.to_str()
+                {
+                    self.set_app_excluded(path.to_owned(), true);
+                } else {
+                    self.excluded_apps_status = "请选择有效的 .exe 路径。".into();
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.excluded_apps_status = "系统无法打开文件选择对话框。".into();
+            }
+            _ => {}
+        }
+
         if pick_folder {
             let mut dialog = FileDialog::open_folder().title("选择数据库保存位置");
-            if let Some(parent) = std::path::Path::new(&self.storage_path).parent() {
+            if let Some(parent) = Path::new(&self.storage_path).parent() {
                 dialog = dialog.directory(parent);
             }
             ui.show_file_dialog("storage-location", dialog);

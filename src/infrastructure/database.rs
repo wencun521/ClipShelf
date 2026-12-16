@@ -129,6 +129,14 @@ pub enum Command {
         value: String,
         reply: Sender<Reply>,
     },
+    ExcludedApps {
+        reply: Sender<Reply>,
+    },
+    SetAppExcluded {
+        path: String,
+        excluded: bool,
+        reply: Sender<Reply>,
+    },
     /// 把现有数据库迁移到 `target` 并立即切换，成功后旧文件被删除。
     MoveDatabase {
         target: PathBuf,
@@ -143,6 +151,7 @@ pub enum Reply {
         is_new: bool,
         evicted: usize,
     },
+    ExcludedSource,
     Items {
         items: Vec<HistoryItem>,
         total: i64,
@@ -154,6 +163,7 @@ pub enum Reply {
     Count(i64),
     Counts(Stats),
     Setting(Option<String>),
+    ExcludedApps(Vec<String>),
     Error(String),
 }
 
@@ -262,6 +272,19 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                 respond(
                     reply,
                     set_setting(db!(), &key, &value).map(|()| Reply::Done { affected: 1 }),
+                );
+            }
+            Command::ExcludedApps { reply } => {
+                respond(reply, excluded_apps(db!()).map(Reply::ExcludedApps));
+            }
+            Command::SetAppExcluded {
+                path,
+                excluded,
+                reply,
+            } => {
+                respond(
+                    reply,
+                    set_app_excluded(db!(), &path, excluded).map(Reply::ExcludedApps),
                 );
             }
             Command::MoveDatabase { target, reply } => {
@@ -450,6 +473,17 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 6 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS excluded_apps (
+                 path_key TEXT PRIMARY KEY,
+                 path     TEXT NOT NULL
+             );
+             PRAGMA user_version = 6;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -539,6 +573,18 @@ fn upsert(conn: &mut Connection, item: NewItem, source_exe: Option<&str>) -> Res
     };
     let timestamp = now();
     let tx = conn.transaction().map_err(to_msg)?;
+    if let Some(source) = source_exe {
+        let excluded = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM excluded_apps WHERE path_key = ?1)",
+                [app_path_key(source)],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(to_msg)?;
+        if excluded {
+            return Ok(Reply::ExcludedSource);
+        }
+    }
 
     let existing: Option<i64> = tx
         .query_row(
@@ -812,6 +858,37 @@ fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> 
     .map_err(to_msg)
 }
 
+fn app_path_key(path: &str) -> String {
+    path.replace('/', "\\").to_lowercase()
+}
+
+fn set_app_excluded(conn: &Connection, path: &str, excluded: bool) -> Result<Vec<String>, String> {
+    if !Path::new(path).is_absolute() {
+        return Err("应用路径必须是绝对路径".into());
+    }
+    let key = app_path_key(path);
+    let tx = conn.unchecked_transaction().map_err(to_msg)?;
+    if excluded {
+        tx.execute(
+            "INSERT INTO excluded_apps(path_key, path) VALUES (?1, ?2)
+             ON CONFLICT(path_key) DO NOTHING",
+            params![key, path],
+        )
+    } else {
+        tx.execute("DELETE FROM excluded_apps WHERE path_key = ?1", [key])
+    }
+    .map_err(to_msg)?;
+    let apps = excluded_apps(&tx)?;
+    tx.commit().map_err(to_msg)?;
+    Ok(apps)
+}
+
+fn excluded_apps(conn: &Connection) -> Result<Vec<String>, String> {
+    conn.prepare("SELECT path FROM excluded_apps ORDER BY path_key")
+        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+        .map_err(to_msg)
+}
+
 /// 只读查询，供自检在重开数据库后验证持久化。
 pub fn load(conn: &Connection, id: i64) -> rusqlite::Result<Option<HistoryItem>> {
     conn.query_row(
@@ -1039,7 +1116,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let item = get(&conn, 1).unwrap().unwrap();
         assert_eq!(item.kind, ItemKind::Text);
         assert_eq!(item.content, "旧记录");
@@ -1051,6 +1128,52 @@ mod tests {
         assert!(!item.is_favorite);
         assert!(item.thumbnail.is_none());
         assert!(item.image.is_none());
+        assert!(excluded_apps(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn excluded_apps_skip_new_and_repeated_captures_until_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let mut recorder = open(&path).unwrap();
+        let settings = open(&path).unwrap();
+        let editor = r"C:\Apps\Éditeur.exe";
+        let same_editor = "c:/apps/éditeur.exe";
+        let other_editor = r"D:\Apps\Éditeur.exe";
+        let Reply::Upserted { item: existing, .. } =
+            super::upsert(&mut recorder, text("旧记录"), Some(editor)).unwrap()
+        else {
+            panic!("unexpected reply");
+        };
+
+        set_app_excluded(&settings, editor, true).unwrap();
+        set_app_excluded(&settings, same_editor, true).unwrap();
+        assert_eq!(excluded_apps(&settings).unwrap(), [editor]);
+        for value in ["旧记录", "新内容"] {
+            assert!(matches!(
+                super::upsert(&mut recorder, text(value), Some(same_editor)).unwrap(),
+                Reply::ExcludedSource
+            ));
+        }
+        assert_eq!(count(&recorder).unwrap(), 1);
+        assert_eq!(get(&recorder, existing.id).unwrap().unwrap().copy_count, 1);
+
+        assert!(matches!(
+            super::upsert(&mut recorder, text("另一路径"), Some(other_editor)).unwrap(),
+            Reply::Upserted { .. }
+        ));
+        super::upsert(&mut recorder, text("未知来源"), None).unwrap();
+        assert_eq!(count(&recorder).unwrap(), 3);
+
+        set_app_excluded(&settings, same_editor, false).unwrap();
+        assert!(excluded_apps(&settings).unwrap().is_empty());
+        let Reply::Upserted { item, .. } =
+            super::upsert(&mut recorder, text("旧记录"), Some(editor)).unwrap()
+        else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(item.id, existing.id);
+        assert_eq!(item.copy_count, 2);
     }
 
     #[test]
