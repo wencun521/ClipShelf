@@ -116,6 +116,18 @@ cargo run --locked --release
 
 > ClipShelf 目前是早期预览版：Windows 10、高 DPI 和 10,000 条记录的性能仍在验证。已知限制见上方「当前边界」。
 
+## 自动测试与发布
+
+- 分支推送和拉取请求会在 GitHub Actions 的 Windows 环境运行 `cargo test --locked`。也可以在 Actions 页手动运行 **Windows CI**。
+- 推送 `v主版本.次版本.修订号` 形式的 Git 标签后，**Windows Release** 会先运行测试，再编译 Windows x64 版并将 `clipboard-history.exe` 上传到 GitHub Releases。
+
+发版时，在包含本次发布内容的提交上创建并推送版本标签。将下面的 `v0.2.0` 替换为要发布的版本。
+
+```powershell
+git tag -a v0.2.0 -m "ClipShelf v0.2.0"
+git push origin v0.2.0
+```
+
 ## 致谢
 
 - [CPUI](https://cpui.io/zh-cn/) 与 [cpui-desktop](https://github.com/DEEIX-AI/cpui)：CPU 渲染的 Rust 原生界面、托盘与快捷键。
