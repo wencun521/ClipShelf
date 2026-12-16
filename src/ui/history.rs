@@ -10,7 +10,7 @@ use crate::infrastructure::database::Stats;
 use crate::infrastructure::windows::shell_icon;
 use crate::ui::item_menu::{self, MenuChoice, MenuTarget};
 
-const ROW_HEIGHT: f32 = 80.0;
+const ESTIMATED_ROW_HEIGHT: f32 = 72.0;
 
 fn filter_bar(ui: &mut Ui<'_>, filter: &mut Filter, stats: Stats) {
     let filters = [
@@ -45,71 +45,64 @@ fn filter_bar(ui: &mut Ui<'_>, filter: &mut Filter, stats: Stats) {
     });
 }
 
-/// 所有记录使用同一宽度的图标区，图片按长边限制等比缩放。
-fn row_visual(ui: &mut Ui<'_>, row: &RowView) {
-    let t = ui.theme();
-    let (icon, swatch) = row.icon;
-    let tone = match icon {
-        IconName::Link | IconName::Mail => t.accent,
-        IconName::Folder => t.warning,
-        IconName::Terminal | IconName::Code => t.success,
-        IconName::Palette => swatch.unwrap_or(t.accent),
-        _ => t.muted_foreground,
-    };
-    let bg = if row.thumbnail.is_some() {
-        t.muted
-    } else {
-        t.background.mix(tone, 0.09)
-    };
-    ui.column()
-        .w(48)
-        .h(42)
-        .center()
-        .bg(bg)
-        .rounded(7)
-        .children(|ui| {
-            if let Some(bitmap) = &row.thumbnail {
-                let (w, h) = bitmap.size();
-                let scale = (46.0 / w.max(1) as f32).min(40.0 / h.max(1) as f32);
-                ui.image(bitmap)
-                    .size(w as f32 * scale, h as f32 * scale)
-                    .alt("图片缩略图");
-            } else if let Some(color) = swatch {
-                ui.column()
-                    .w(22)
-                    .h(22)
-                    .rounded(5)
-                    .bordered()
-                    .bg(color)
-                    .children(|_| {});
-            } else if let Some(bitmap) = row.file_icon() {
-                ui.image(&bitmap).size(32, 32).alt("文件图标");
-            } else {
-                ui.icon(icon).size(21).text_color(tone);
-            }
-        });
+fn row_heading_icon(ui: &mut Ui<'_>, row: &RowView) {
+    let source = row.source_exe.as_deref().map(Path::new);
+    let app_name = source
+        .and_then(Path::file_stem)
+        .and_then(|name| name.to_str());
+    let bitmap = source.and_then(shell_icon::for_path);
+    let theme = ui.theme();
+    let (_, response) = ui.row().w(18).h(18).center().children_with_response(|ui| {
+        if let Some(bitmap) = &bitmap {
+            ui.image(bitmap)
+                .size(16, 16)
+                .alt(app_name.unwrap_or("来源应用"));
+        } else {
+            let (icon, swatch) = row.icon;
+            let color = match icon {
+                IconName::Link | IconName::Mail => theme.accent,
+                IconName::Folder => theme.warning,
+                IconName::Terminal | IconName::Code => theme.success,
+                _ => swatch.unwrap_or(theme.muted_foreground),
+            };
+            ui.icon(icon).size(16).text_color(color);
+        }
+    });
+    if let Some(app_name) = app_name {
+        ui.tooltip(&response, format_args!("来源应用 · {app_name}"));
+    }
 }
 
-fn row_icons(ui: &mut Ui<'_>, row: &RowView) {
-    let Some(path) = row.source_exe.as_deref().map(Path::new) else {
-        row_visual(ui, row);
-        return;
-    };
-    let Some(app_name) = path.file_stem().and_then(|name| name.to_str()) else {
-        row_visual(ui, row);
-        return;
-    };
-    let icon = shell_icon::for_path(path);
-    ui.column().w(48).h(64).items_start().gap(4).children(|ui| {
-        let (_, response) = ui.row().w(18).h(18).center().children_with_response(|ui| {
-            if let Some(icon) = &icon {
-                ui.image(icon).size(16, 16).alt(app_name);
-            } else {
-                ui.icon(IconName::Monitor).size(14).aria_label(app_name);
+fn row_preview(ui: &mut Ui<'_>, row: &RowView) {
+    ui.row().w_fill().items_center().gap(6).children(|ui| {
+        if let Some(bitmap) = &row.thumbnail {
+            let (width, height) = bitmap.size();
+            let scale = (96.0 / width.max(1) as f32).min(45.0 / height.max(1) as f32);
+            ui.image(bitmap)
+                .size(width as f32 * scale, height as f32 * scale)
+                .alt("图片缩略图");
+            if row.kind == ItemKind::Image {
+                return;
             }
+        } else if row.kind == ItemKind::Files {
+            if let Some(icon) = row.file_icon() {
+                ui.image(&icon).size(16, 16).alt("文件图标");
+            } else {
+                let color = ui.theme().muted_foreground;
+                ui.icon(row.icon.0).size(16).text_color(color);
+            }
+        }
+
+        // 预览按剩余宽度折行，长网址也不会撑开剪切项。
+        ui.row().w_fill().overflow_hidden().children(|ui| {
+            ui.text(&row.preview)
+                .text_size(12)
+                .line_height(15)
+                .font_semibold()
+                .w(cpui::Sizing::Percent(1.0))
+                .line_clamp(3)
+                .tooltip(&row.preview);
         });
-        ui.tooltip(&response, format_args!("来源应用 · {app_name}"));
-        row_visual(ui, row);
     });
 }
 
@@ -303,7 +296,7 @@ impl HistoryApp {
 
             let response = ui
                 .list(rows.len())
-                .row_height(ROW_HEIGHT)
+                .estimated_row_height(ESTIMATED_ROW_HEIGHT)
                 .fill()
                 .row_key(|index| rows[index].id)
                 .show(|ui, index| {
@@ -316,10 +309,10 @@ impl HistoryApp {
                         theme.background
                     };
 
-                    ui.row().fill().px(6).py(1).children(|ui| {
+                    ui.row().w_fill().px(6).py(2).children(|ui| {
                         let mut container = ui
                             .row()
-                            .fill()
+                            .w_fill()
                             .rounded(9)
                             .items_center()
                             .pr(8)
@@ -341,31 +334,16 @@ impl HistoryApp {
                                 .rounded(2)
                                 .bg(stripe)
                                 .children(|_| {});
-                            row_icons(ui, row);
-                            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
-                                // 限制预览区的宽度，让长网址在行内折行。
-                                ui.row().w_fill().overflow_hidden().children(|ui| {
-                                    ui.text(&row.preview)
-                                        .text_size(12)
-                                        .line_height(15)
-                                        .font_semibold()
-                                        .w(cpui::Sizing::Percent(1.0))
-                                        .line_clamp(3)
-                                        .tooltip(&row.preview);
-                                });
-                                // 时间和操作共用底部一行，悬停时预览的宽度不变。
+                            ui.column().w_fill().py(6).gap(3).children(|ui| {
                                 ui.row()
                                     .w_fill()
                                     .h(theme.control_height_sm)
                                     .items_center()
-                                    .gap(2)
+                                    .gap(4)
                                     .children(|ui| {
-                                        ui.text(&row.meta)
-                                            .muted()
-                                            .text_size(11)
-                                            .w_fill()
-                                            .truncate()
-                                            .tooltip(&row.meta);
+                                        row_heading_icon(ui, row);
+                                        ui.text(row.type_label).muted().text_size(12);
+                                        ui.spacer();
                                         if row.pinned {
                                             ui.icon(IconName::Pin)
                                                 .size(12)
@@ -396,6 +374,7 @@ impl HistoryApp {
                                                 .truncate();
                                         }
                                     });
+                                row_preview(ui, row);
                             });
                         });
 
@@ -476,7 +455,7 @@ impl HistoryApp {
             ui.open_dialog("detail");
         }
 
-        // 借用详情而不是每帧克隆正文；字符数、行数和相对时间在打开时已算好。
+        // 借用详情而不是每帧克隆正文。
         let mut sheet_action: Option<Action> = None;
         if let Some(item) = self.detail_item.as_ref() {
             let pin_label = if item.is_pinned {
@@ -490,8 +469,6 @@ impl HistoryApp {
                 "收藏"
             };
             let detail_time = self.detail_time.as_str();
-            let chars = self.detail_chars;
-            let lines = self.detail_lines;
             let kind = item.kind;
             let file_count = item.file_count();
             let bitmap = self.detail_bitmap.as_ref();
@@ -500,13 +477,17 @@ impl HistoryApp {
                 ui.column().h_fill().w_fill().gap(10).children(|ui| {
                     ui.row().gap(6).children(|ui| {
                         match kind {
-                            ItemKind::Image => ui.badge(format_args!(
-                                "图片 · {} × {}",
-                                item.image_width, item.image_height
-                            )),
-                            ItemKind::Files => ui.badge(format_args!("{file_count} 个项目")),
-                            ItemKind::Text => ui.badge(format_args!("{chars} 字符 · {lines} 行")),
-                        };
+                            ItemKind::Image => {
+                                ui.badge(format_args!(
+                                    "图片 · {} × {}",
+                                    item.image_width, item.image_height
+                                ));
+                            }
+                            ItemKind::Files => {
+                                ui.badge(format_args!("{file_count} 个项目"));
+                            }
+                            ItemKind::Text => {}
+                        }
                         ui.badge(format_args!("{} 次复制", item.copy_count));
                         ui.badge(detail_time);
                     });

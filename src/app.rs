@@ -94,7 +94,7 @@ pub(crate) struct RowView {
     pub(crate) source_exe: Option<String>,
     pub(crate) can_preview: bool,
     pub(crate) icon: (cpui::IconName, Option<cpui::Color>),
-    pub(crate) meta: String,
+    pub(crate) type_label: &'static str,
     pub(crate) time: String,
     pub(crate) pinned: bool,
     pub(crate) favorite: bool,
@@ -107,7 +107,7 @@ pub(crate) struct RowView {
 impl RowView {
     fn from_item(item: &HistoryItem) -> Self {
         let preview = match item.kind {
-            ItemKind::Image => format!("{} × {}", item.image_width, item.image_height),
+            ItemKind::Image => "缩略图不可用".into(),
             _ => item.preview(240),
         };
         let file_paths = item.file_paths();
@@ -123,15 +123,11 @@ impl RowView {
         };
         let time = fmt_absolute_time(item.last_copied_at);
         let can_preview = preview::available(item);
-        let meta = match item.kind {
-            ItemKind::Text => format!(
-                "{} · {} 字符",
-                crate::ui::content_icon::label(&preview),
-                item.content.chars().count()
-            ),
-            ItemKind::Image if item.byte_size == 0 => "PNG".to_string(),
-            ItemKind::Image => format!("PNG · {}", format_size(item.byte_size)),
-            ItemKind::Files => file_meta(&file_paths, icon, item.byte_size),
+        let type_label = match item.kind {
+            ItemKind::Text => crate::ui::content_icon::label(icon),
+            ItemKind::Image => "图片",
+            ItemKind::Files if icon == IconName::Folder => "文件夹",
+            ItemKind::Files => "文件",
         };
         Self {
             id: item.id,
@@ -140,7 +136,7 @@ impl RowView {
             preview,
             source_exe: item.source_exe.clone(),
             can_preview,
-            meta,
+            type_label,
             time,
             pinned: item.is_pinned,
             favorite: item.is_favorite,
@@ -155,33 +151,6 @@ impl RowView {
     /// 按需读取 Windows 文件图标；同一路径会缓存，缩略图优先。
     pub(crate) fn file_icon(&self) -> Option<Bitmap> {
         shell_icon::for_path(Path::new(self.file_path.as_deref()?))
-    }
-}
-
-/// 文件夹没有可直接显示的内容大小。旧文件记录缺少大小时才读取当前路径。
-fn file_meta(paths: &[&str], icon: IconName, bytes: u64) -> String {
-    if icon == IconName::Folder {
-        return "文件夹".into();
-    }
-    let label = match paths {
-        [path] => Path::new(path)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .filter(|ext| {
-                !ext.is_empty() && ext.len() <= 10 && ext.bytes().all(|c| c.is_ascii_alphanumeric())
-            })
-            .map(|ext| ext.to_ascii_uppercase())
-            .unwrap_or_else(|| "文件".into()),
-        _ => format!("{} 个项目", paths.len()),
-    };
-    let size = if bytes > 0 {
-        Some(bytes)
-    } else {
-        size_of_paths(paths)
-    };
-    match size {
-        Some(size) => format!("{label} · {}", format_size(size)),
-        None => label,
     }
 }
 
@@ -252,8 +221,6 @@ pub struct HistoryApp {
     pub(crate) detail_bitmap: Option<Bitmap>,
     previews: preview::PreviewFiles,
     pub(crate) detail_time: String,
-    pub(crate) detail_chars: usize,
-    pub(crate) detail_lines: usize,
     pub(crate) detail_open: bool,
     /// 已打开系统保存对话框的图片记录，等待用户选择路径。
     pending_image_save: Option<i64>,
@@ -335,8 +302,6 @@ impl HistoryApp {
             detail_bitmap: None,
             previews: Default::default(),
             detail_time: String::new(),
-            detail_chars: 0,
-            detail_lines: 0,
             detail_open: false,
             pending_image_save: None,
             menu_row_id: None,
@@ -413,8 +378,6 @@ impl HistoryApp {
             }
         };
         self.detail_time = fmt_relative_time(item.last_copied_at);
-        self.detail_chars = item.content.chars().count();
-        self.detail_lines = item.content.lines().count().max(1);
         self.detail_bitmap = item
             .image
             .as_deref()
@@ -1203,33 +1166,6 @@ fn tray_menu_position(cursor_x: i32, cursor_y: i32) -> (f32, f32) {
     (x / scale, y / scale)
 }
 
-/// 没有可读取的文件时返回 None，避免把目录或失效路径显示为零字节。
-fn size_of_paths(paths: &[&str]) -> Option<u64> {
-    paths
-        .iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| metadata.len())
-        .reduce(u64::saturating_add)
-}
-
-/// 把字节数格式化成列表里的短标签，二进制单位，保留两位小数。
-fn format_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let bytes_f = bytes as f64;
-    if bytes_f < KB {
-        format!("{bytes} B")
-    } else if bytes_f < MB {
-        format!("{:.2} KB", bytes_f / KB)
-    } else if bytes_f < GB {
-        format!("{:.2} MB", bytes_f / MB)
-    } else {
-        format!("{:.2} GB", bytes_f / GB)
-    }
-}
-
 /// 另存为对话框里的默认文件名，带尺寸便于区分。
 fn image_file_name(item: &HistoryItem) -> String {
     format!(
@@ -1289,27 +1225,26 @@ mod tests {
     }
 
     #[test]
-    fn file_metadata_distinguishes_folders_and_zero_byte_files() {
+    fn file_rows_show_the_type_and_name() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("empty.txt");
         std::fs::write(&file, []).unwrap();
-        let folder = dir.path().to_str().unwrap();
-        let path = file.to_str().unwrap();
-        assert_eq!(file_meta(&[folder], IconName::Folder, 0), "文件夹");
-        assert_eq!(file_meta(&[path], IconName::FileText, 0), "TXT · 0 B");
-        assert_eq!(file_meta(&[folder, path], IconName::Files, 1024), "2 个项目 · 1.00 KB");
+        let folder = sample_item(ItemKind::Files, dir.path().to_str().unwrap());
+        let file = sample_item(ItemKind::Files, file.to_str().unwrap());
+        assert_eq!(RowView::from_item(&folder).type_label, "文件夹");
+        let row = RowView::from_item(&file);
+        assert_eq!(row.type_label, "文件");
+        assert_eq!(row.preview, "empty.txt");
     }
 
-    #[test]
-    fn image_row_uses_dimensions_as_title_and_png_size_as_metadata() {
-        let item = HistoryItem {
+    fn sample_item(kind: ItemKind, content: &str) -> HistoryItem {
+        HistoryItem {
             id: 1,
-            kind: ItemKind::Image,
-            content: "图片 1600 × 900".into(),
+            kind,
+            content: content.into(),
             source_exe: None,
             image_width: 1600,
             image_height: 900,
-            byte_size: 2048,
             thumbnail: None,
             image: None,
             created_at: 0,
@@ -1317,20 +1252,14 @@ mod tests {
             copy_count: 1,
             is_pinned: false,
             is_favorite: false,
-        };
-        let row = RowView::from_item(&item);
-        assert_eq!(row.preview, "1600 × 900");
-        assert_eq!(row.meta, "PNG · 2.00 KB");
-        assert!(!row.time.is_empty());
+        }
     }
 
     #[test]
-    fn sizes_use_binary_units() {
-        assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(1023), "1023 B");
-        assert_eq!(format_size(1024), "1.00 KB");
-        assert_eq!(format_size(2_510), "2.45 KB");
-        assert_eq!(format_size(5 * 1024 * 1024), "5.00 MB");
-        assert_eq!(format_size(2 * 1024 * 1024 * 1024), "2.00 GB");
+    fn image_rows_without_a_thumbnail_show_a_placeholder() {
+        let row = RowView::from_item(&sample_item(ItemKind::Image, "图片 1600 × 900"));
+        assert_eq!(row.type_label, "图片");
+        assert_eq!(row.preview, "缩略图不可用");
+        assert!(!row.time.is_empty());
     }
 }

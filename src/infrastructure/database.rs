@@ -485,7 +485,6 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
         source_exe: row.get("source_exe")?,
         image_width: row.get::<_, i64>("image_width")?.max(0) as u32,
         image_height: row.get::<_, i64>("image_height")?.max(0) as u32,
-        byte_size: row.get::<_, i64>("byte_size")?.max(0) as u64,
         thumbnail: row.get("thumb_png")?,
         image: None,
         created_at: row.get("created_at")?,
@@ -505,8 +504,8 @@ fn row_to_full_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
 
 /// 列表查询不带原图，避免把大块 BLOB 读进内存。
 const COLUMNS: &str =
-    "id, kind, content, image_width, image_height, byte_size, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe";
-const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, byte_size, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe, image_png";
+    "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe";
+const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe, image_png";
 
 fn upsert(conn: &mut Connection, item: NewItem, source_exe: Option<&str>) -> Result<Reply, String> {
     let (kind, content, hash, image, byte_size) = match item {
@@ -1045,7 +1044,10 @@ mod tests {
         assert_eq!(item.kind, ItemKind::Text);
         assert_eq!(item.content, "旧记录");
         assert!(item.source_exe.is_none());
-        assert_eq!(item.byte_size, 0);
+        let byte_size: i64 = conn
+            .query_row("SELECT byte_size FROM history_items WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(byte_size, 0);
         assert!(!item.is_favorite);
         assert!(item.thumbnail.is_none());
         assert!(item.image.is_none());

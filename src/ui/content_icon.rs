@@ -48,8 +48,8 @@ pub(crate) fn classify(preview: &str) -> (IconName, Option<Color>) {
 }
 
 /// 文本记录的类型名称，与左侧图标保持同一套分类。
-pub(crate) fn label(preview: &str) -> &'static str {
-    match classify(preview).0 {
+pub(crate) fn label(icon: IconName) -> &'static str {
+    match icon {
         IconName::Palette => "色值",
         IconName::Link => "链接",
         IconName::Folder => "路径",
@@ -112,13 +112,17 @@ mod tests {
 
     #[test]
     fn labels_follow_the_same_classification() {
-        assert_eq!(label(r"F:\Projects"), "路径");
-        assert_eq!(label("https://example.com"), "链接");
-        assert_eq!(label("a@example.com"), "邮箱");
-        assert_eq!(label("cargo build"), "命令");
-        assert_eq!(label("fn main() {}"), "代码");
-        assert_eq!(label("#2563EB"), "色值");
-        assert_eq!(label("普通文本"), "文本");
+        for (text, expected) in [
+            (r"F:\Projects", "路径"),
+            ("https://example.com", "链接"),
+            ("a@example.com", "邮箱"),
+            ("cargo build", "命令"),
+            ("fn main() {}", "代码"),
+            ("#2563EB", "色值"),
+            ("普通文本", "文本"),
+        ] {
+            assert_eq!(label(classify(text).0), expected);
+        }
     }
 
     #[test]
