@@ -14,7 +14,7 @@ use cpui_desktop::{
 
 use crate::domain::{HistoryItem, ItemKind};
 use crate::event::AppEvent;
-use crate::infrastructure::database::{self, Reply, Scope, Stats};
+use crate::infrastructure::database::{self, PreparedRestore, Reply, Scope, Stats};
 use crate::infrastructure::windows::autostart;
 use crate::infrastructure::windows::clipboard;
 use crate::infrastructure::windows::paste::{PendingPaste, Target};
@@ -203,6 +203,7 @@ pub struct HistoryApp {
     pub(crate) storage_path: String,
     pub(crate) storage_locked: bool,
     pub(crate) storage_status: String,
+    pub(crate) prepared_restore: Option<PreparedRestore>,
     /// 首次启动时是否还需要展示隐私提示。
     pub(crate) privacy_pending: bool,
     pub(crate) shortcut_status: String,
@@ -289,6 +290,7 @@ impl HistoryApp {
             storage_path: String::new(),
             storage_locked: false,
             storage_status: String::new(),
+            prepared_restore: None,
             privacy_pending,
             shortcut_status: String::new(),
             tray: None,
@@ -726,20 +728,9 @@ impl HistoryApp {
         self.autostart_status.clear();
         self.appearance_status.clear();
         self.storage_status.clear();
-        self.excluded_apps_status.clear();
-        match self.session.excluded_apps() {
-            Ok(apps) => self.excluded_apps = apps,
-            Err(err) => self.excluded_apps_status = format!("读取排除列表失败：{err}"),
-        }
         self.storage_path = database::db_path().display().to_string();
         self.storage_locked = database::path_is_overridden();
-        self.capacity = self
-            .session
-            .setting(CAPACITY_SETTING)
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(database::DEFAULT_CAPACITY);
+        self.reload_history_settings();
         self.autostart = autostart::enabled();
         // 在本帧末尾创建设置窗口；已打开时 CPUI 只会把它提到最前。
         let options = Options::new("ClipShelf 设置")
@@ -753,6 +744,21 @@ impl HistoryApp {
             .icon(crate::ui::brand::icon().clone())
             .app_id(APP_ID);
         ui.open_window(Window::named(SETTINGS_WINDOW), options);
+    }
+
+    fn reload_history_settings(&mut self) {
+        self.capacity = self
+            .session
+            .setting(CAPACITY_SETTING)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(database::DEFAULT_CAPACITY);
+        self.excluded_apps_status.clear();
+        match self.session.excluded_apps() {
+            Ok(apps) => self.excluded_apps = apps,
+            Err(err) => self.excluded_apps_status = format!("读取排除列表失败：{err}"),
+        }
     }
 
     pub(crate) fn set_app_excluded(&mut self, path: String, excluded: bool) {
@@ -948,6 +954,32 @@ impl HistoryApp {
         }
     }
 
+    pub(crate) fn restore_backup(&mut self) {
+        let Some(backup) = self.prepared_restore.take() else {
+            return;
+        };
+        self.storage_status = match self.session.restore_backup(backup) {
+            Ok(previous_backup) => {
+                self.dismiss_detail();
+                self.pending_image_save = None;
+                self.menu_row_id = None;
+                self.hovered_row = None;
+                self.keyboard_paste = None;
+                self.pending_paste = None;
+                self.query.clear();
+                self.filter = Filter::All;
+                self.selected = 0;
+                self.reload_history_settings();
+                self.refresh();
+                format!(
+                    "恢复完成。恢复前的备份保存在 {}。部分设置将在下次启动时生效。",
+                    previous_backup.display()
+                )
+            }
+            Err(err) => format!("恢复失败：{err}"),
+        };
+    }
+
     /// 隐私提示确认后写入标记，之后不再出现。
     pub(crate) fn acknowledge_privacy(&mut self) {
         self.privacy_pending = false;
@@ -957,6 +989,7 @@ impl HistoryApp {
     }
 
     pub(crate) fn close_settings(&mut self) {
+        self.prepared_restore = None;
         self.cancel_capture();
         self.shortcut_status.clear();
     }

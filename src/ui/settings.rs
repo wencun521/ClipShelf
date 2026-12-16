@@ -39,8 +39,11 @@ impl HistoryApp {
         let mut leave = false;
         if self.capturing_shortcut {
             self.capture_shortcut(ui);
-        } else if !ui.is_dialog_open("clear") && ui.take_key(Key::Escape) {
-            // 清空确认打开时，Esc 留给弹层关闭，不退出设置页。
+        } else if !ui.is_dialog_open("clear")
+            && !ui.is_dialog_open("restore-backup")
+            && ui.take_key(Key::Escape)
+        {
+            // 确认弹层打开时，Esc 留给弹层关闭。
             leave = true;
         }
         if self.settings_header(ui) {
@@ -71,6 +74,7 @@ impl HistoryApp {
         let (mut save_capacity, mut toggle_autostart) = (false, false);
         let mut save_appearance = false;
         let (mut pick_folder, mut reset_location) = (false, false);
+        let (mut export_backup, mut choose_restore) = (false, false);
         let mut pick_excluded_app = false;
         let mut remove_excluded_app = None;
 
@@ -292,8 +296,18 @@ impl HistoryApp {
                                     .muted()
                                     .text_sm();
                             }
+                            ui.separator();
+
+                            ui.text("备份与恢复").font_semibold();
+                            ui.text("备份包含历史和应用设置，未加密。恢复会替换当前数据，并在数据库同目录保留恢复前的备份。")
+                                .muted()
+                                .text_sm();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                export_backup = ui.button("导出备份…").small().outline().clicked();
+                                choose_restore = ui.button("恢复备份…").small().outline().clicked();
+                            });
                             if !storage_status.is_empty() {
-                                ui.text(&storage_status).text_sm().text_color(theme.accent);
+                                ui.text(&storage_status).w_fill().selectable().text_sm().text_color(theme.accent);
                             }
 
                             ui.separator();
@@ -467,6 +481,7 @@ impl HistoryApp {
         if reset_location {
             self.relocate_storage(database::default_db_path());
         }
+        self.backup_dialogs(ui, export_backup, choose_restore);
 
         if save_capacity {
             self.apply_capacity(capacity);
@@ -502,6 +517,81 @@ impl HistoryApp {
         if leave {
             self.close_settings();
             ui.close_window();
+        }
+    }
+
+    fn backup_dialogs(&mut self, ui: &mut Ui<'_>, export: bool, restore: bool) {
+        if export {
+            let filename = format!(
+                "ClipShelf-{}.db",
+                chrono::Local::now().format("%Y%m%d-%H%M%S")
+            );
+            ui.show_file_dialog(
+                "export-backup",
+                FileDialog::save_file()
+                    .title("导出 ClipShelf 备份")
+                    .file_name(filename)
+                    .filter("ClipShelf 备份", &["db"]),
+            );
+        }
+        if restore {
+            ui.show_file_dialog(
+                "choose-backup",
+                FileDialog::open_file()
+                    .title("选择 ClipShelf 备份")
+                    .filter("SQLite 数据库", &["db", "sqlite", "sqlite3"]),
+            );
+        }
+
+        match ui.file_dialog_outcome("export-backup") {
+            Some(FileDialogOutcome::Chosen([path])) => {
+                self.storage_status = match self.session.export_backup(path.clone()) {
+                    Ok(()) => format!("已导出备份到 {}", path.display()),
+                    Err(err) => format!("导出失败：{err}"),
+                };
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.storage_status = "系统无法打开保存对话框。".into();
+            }
+            _ => {}
+        }
+        match ui.file_dialog_outcome("choose-backup") {
+            Some(FileDialogOutcome::Chosen([path])) => {
+                match self.session.prepare_restore(path.clone()) {
+                    Ok(backup) => {
+                        self.prepared_restore = Some(backup);
+                        ui.open_dialog("restore-backup");
+                    }
+                    Err(err) => self.storage_status = format!("无法读取备份：{err}"),
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.storage_status = "系统无法打开文件选择对话框。".into();
+            }
+            _ => {}
+        }
+        if let Some(backup) = &self.prepared_restore {
+            let filename = backup
+                .source
+                .file_name()
+                .unwrap_or(backup.source.as_os_str());
+            let confirmed = ui
+                .alert_dialog("restore-backup", "恢复备份？")
+                .description(format_args!(
+                    "{} 含 {} 条记录。恢复会替换当前历史和应用设置，并先保存恢复前的备份。",
+                    filename.to_string_lossy(),
+                    backup.records
+                ))
+                .confirm("替换并恢复")
+                .cancel("取消")
+                .danger()
+                .confirmed();
+            if confirmed {
+                ui.close_dialog("restore-backup");
+                self.restore_backup();
+            } else if ui.dialog_dismissed("restore-backup") {
+                self.prepared_restore = None;
+            }
         }
     }
 

@@ -12,7 +12,11 @@ use crate::domain::service::{FILES_DOMAIN, IMAGE_DOMAIN, bytes_hash, content_has
 use crate::domain::{HistoryItem, ItemKind};
 use crate::infrastructure::config;
 
+mod backup;
+pub use backup::PreparedRestore;
+
 pub const DEFAULT_CAPACITY: i64 = 1_000;
+const SCHEMA_VERSION: i64 = 6;
 
 /// 图片记录或文件预览需要的图片数据。
 pub struct ImagePayload {
@@ -137,6 +141,18 @@ pub enum Command {
         excluded: bool,
         reply: Sender<Reply>,
     },
+    ExportBackup {
+        target: PathBuf,
+        reply: Sender<Reply>,
+    },
+    PrepareRestore {
+        source: PathBuf,
+        reply: Sender<Reply>,
+    },
+    RestoreBackup {
+        backup: PreparedRestore,
+        reply: Sender<Reply>,
+    },
     /// 把现有数据库迁移到 `target` 并立即切换，成功后旧文件被删除。
     MoveDatabase {
         target: PathBuf,
@@ -164,6 +180,8 @@ pub enum Reply {
     Counts(Stats),
     Setting(Option<String>),
     ExcludedApps(Vec<String>),
+    RestoreReady(PreparedRestore),
+    Restored { previous_backup: PathBuf },
     Error(String),
 }
 
@@ -287,6 +305,22 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                     set_app_excluded(db!(), &path, excluded).map(Reply::ExcludedApps),
                 );
             }
+            Command::ExportBackup { target, reply } => {
+                respond(
+                    reply,
+                    backup::export(db!(), &target).map(|()| Reply::Done { affected: 1 }),
+                );
+            }
+            Command::PrepareRestore { source, reply } => {
+                respond(reply, backup::prepare_restore(source, &path).map(Reply::RestoreReady));
+            }
+            Command::RestoreBackup { backup, reply } => {
+                respond(
+                    reply,
+                    backup::restore(backup, &path)
+                        .map(|previous_backup| Reply::Restored { previous_backup }),
+                );
+            }
             Command::MoveDatabase { target, reply } => {
                 let current = conn.take().expect("数据库连接");
                 let from = path.clone();
@@ -375,6 +409,10 @@ fn copy_database(conn: &Connection, target: &Path) -> Result<(), String> {
     let _: i64 = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
         .map_err(to_msg)?;
+    vacuum_into(conn, target)
+}
+
+fn vacuum_into(conn: &Connection, target: &Path) -> Result<(), String> {
     let target_text = target
         .to_str()
         .ok_or_else(|| "目标路径不是有效的 Unicode".to_string())?;
@@ -473,7 +511,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
-    if version < 6 {
+    if version < SCHEMA_VERSION {
         conn.execute_batch(
             "BEGIN;
              CREATE TABLE IF NOT EXISTS excluded_apps (

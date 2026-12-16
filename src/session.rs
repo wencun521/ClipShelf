@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 
 use chrono::Datelike;
@@ -11,7 +11,9 @@ use crate::domain::service::{
     FILES_DOMAIN, IMAGE_DOMAIN, bytes_hash, content_hash, files_content,
 };
 use crate::domain::{ClipboardCapture, HistoryItem, ItemKind};
-use crate::infrastructure::database::{Command, ImagePayload, NewItem, Reply, Scope, Stats};
+use crate::infrastructure::database::{
+    Command, ImagePayload, NewItem, PreparedRestore, Reply, Scope, Stats,
+};
 use crate::infrastructure::image;
 
 /// 应用自己写回剪贴板后，记录预期的序列号和内容哈希，用于抑制内部通知。
@@ -203,6 +205,30 @@ impl Session {
     pub fn set_app_excluded(&self, path: String, excluded: bool) -> Result<Vec<String>, String> {
         match self.call(|reply| Command::SetAppExcluded { path, excluded, reply })? {
             Reply::ExcludedApps(apps) => Ok(apps),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn export_backup(&self, target: PathBuf) -> Result<(), String> {
+        match self.call(|reply| Command::ExportBackup { target, reply })? {
+            Reply::Done { .. } => Ok(()),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn prepare_restore(&self, source: PathBuf) -> Result<PreparedRestore, String> {
+        match self.call(|reply| Command::PrepareRestore { source, reply })? {
+            Reply::RestoreReady(backup) => Ok(backup),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn restore_backup(&self, backup: PreparedRestore) -> Result<PathBuf, String> {
+        match self.call(|reply| Command::RestoreBackup { backup, reply })? {
+            Reply::Restored { previous_backup } => Ok(previous_backup),
             Reply::Error(err) => Err(err),
             _ => Err("意外的存储回复".into()),
         }

@@ -523,6 +523,7 @@ dependencies = [
  "cpui-desktop",
  "png",
  "rusqlite",
+ "same-file",
  "sha2",
  "tauri-winres",
  "tempfile",
