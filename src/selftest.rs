@@ -220,7 +220,7 @@ fn next_clipboard(rx: &Receiver<AppEvent>) -> Result<(ClipboardCapture, u32), St
             .checked_duration_since(Instant::now())
             .ok_or_else(|| "等待剪贴板通知超时".to_string())?;
         match rx.recv_timeout(left) {
-            Ok(AppEvent::Clipboard { content, seq }) => {
+            Ok(AppEvent::Clipboard { content, seq, .. }) => {
                 // 系统在剪贴板被清空时也会发通知；跳过空内容，不消耗写回抑制。
                 if content.is_empty() {
                     continue;
@@ -237,7 +237,7 @@ fn next_clipboard(rx: &Receiver<AppEvent>) -> Result<(ClipboardCapture, u32), St
 }
 
 fn upserted(session: &mut Session, content: &ClipboardCapture) -> Result<(HistoryItem, bool), String> {
-    match session.upsert(content)? {
+    match session.upsert(content, None)? {
         Reply::Upserted { item, is_new, .. } => Ok((item, is_new)),
         Reply::Error(err) => Err(err),
         _ => Err("意外的存储回复".into()),

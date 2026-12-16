@@ -91,6 +91,7 @@ pub(crate) struct RowView {
     pub(crate) id: i64,
     pub(crate) kind: ItemKind,
     pub(crate) preview: String,
+    pub(crate) source_exe: Option<String>,
     pub(crate) can_preview: bool,
     pub(crate) icon: (cpui::IconName, Option<cpui::Color>),
     pub(crate) meta: String,
@@ -137,6 +138,7 @@ impl RowView {
             kind: item.kind,
             icon: (icon, tint),
             preview,
+            source_exe: item.source_exe.clone(),
             can_preview,
             meta,
             time,
@@ -751,7 +753,7 @@ impl HistoryApp {
         let options = Options::new("ClipShelf 设置")
             .decorations(false)
             .appearance(self.appearance)
-            // 主窗口固定在最前时，设置窗口也要压住它，避免被 345 宽的面板挡住。
+            // 主窗口固定在最前时，设置窗口也要压住它，避免被挡住。
             .always_on_top(self.always_on_top)
             .size(SETTINGS_SIZE.0, SETTINGS_SIZE.1)
             .min_size(SETTINGS_MIN_SIZE.0, SETTINGS_MIN_SIZE.1)
@@ -1032,7 +1034,11 @@ impl App for HistoryApp {
 
         while let Ok(event) = self.events.try_recv() {
             match event {
-                AppEvent::Clipboard { content, seq } => {
+                AppEvent::Clipboard {
+                    content,
+                    seq,
+                    source_exe,
+                } => {
                     // 空通知（剪贴板被短暂清空、或只有富文本）先忽略，
                     // 且不能消耗写回抑制，否则紧随其后的真实回显会被重复记录。
                     if self.paused || content.is_empty() {
@@ -1041,7 +1047,7 @@ impl App for HistoryApp {
                     if self.session.is_internal_write(seq, &content) {
                         continue;
                     }
-                    match self.session.upsert(&content) {
+                    match self.session.upsert(&content, source_exe) {
                         Ok(Reply::Upserted {
                             item,
                             is_new,
@@ -1300,6 +1306,7 @@ mod tests {
             id: 1,
             kind: ItemKind::Image,
             content: "图片 1600 × 900".into(),
+            source_exe: None,
             image_width: 1600,
             image_height: 900,
             byte_size: 2048,

@@ -44,7 +44,11 @@ impl Session {
 
     /// 把一次剪贴板内容写入历史。图片先转成原图 + 缩略图两份 PNG；
     /// 复制文件时如果里面有图片，也会读取一张作为列表预览。
-    pub fn upsert(&self, capture: &ClipboardCapture) -> Result<Reply, String> {
+    pub fn upsert(
+        &self,
+        capture: &ClipboardCapture,
+        source_exe: Option<String>,
+    ) -> Result<Reply, String> {
         let item = match capture {
             ClipboardCapture::Text(text) => NewItem::Text(text.clone()),
             ClipboardCapture::Files(paths) => {
@@ -75,7 +79,11 @@ impl Session {
                 })
             }
         };
-        self.call(|reply| Command::Upsert { item, reply })
+        self.call(|reply| Command::Upsert {
+            item,
+            source_exe,
+            reply,
+        })
     }
 
     pub fn get(&self, id: i64) -> Result<Option<HistoryItem>, String> {

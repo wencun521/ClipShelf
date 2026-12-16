@@ -12,23 +12,27 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
-    PostQuitMessage, RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WM_DESTROY, WNDCLASSW,
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostQuitMessage, RegisterClassW, TranslateMessage,
+    WM_CLIPBOARDUPDATE, WM_DESTROY, WNDCLASSW,
+};
+use windows::core::{PWSTR, w};
 
 use crate::domain::ClipboardCapture;
 use crate::domain::service::files_content;
@@ -126,9 +130,9 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
-            let seq = unsafe { GetClipboardSequenceNumber() };
             match read_clipboard() {
-                Ok(content) => notify(AppEvent::Clipboard { content, seq }),
+                Ok(Some(event)) => notify(event),
+                Ok(None) => {}
                 // 只报告诊断信息，不含正文。
                 Err(reason) => notify(AppEvent::ClipboardReadFailed(reason)),
             }
@@ -190,10 +194,11 @@ unsafe fn read_open_clipboard() -> Result<String, String> {
     Ok(text)
 }
 
-/// 读取剪贴板内容：文件列表优先，其次文本，最后图片。
-/// 监听线程的统一入口；没有任何可记录格式时返回空文本。
-pub fn read_clipboard() -> Result<ClipboardCapture, String> {
-    let mut last_error = String::new();
+/// 在同一次打开剪贴板期间采集正文、所有者和序列号。
+fn read_clipboard() -> Result<Option<AppEvent>, String> {
+    let notification_seq = unsafe { GetClipboardSequenceNumber() };
+    let foreground_pid = window_pid(unsafe { GetForegroundWindow() })
+        .filter(|pid| *pid != std::process::id());
     for attempt in 0..MAX_OPEN_ATTEMPTS {
         if attempt > 0 {
             thread::sleep(RETRY_DELAY);
@@ -202,28 +207,65 @@ pub fn read_clipboard() -> Result<ClipboardCapture, String> {
         unsafe {
             if !has_recordable_format() {
                 if last {
-                    return Ok(ClipboardCapture::Text(String::new()));
+                    return Ok(None);
                 }
                 continue;
             }
             if OpenClipboard(None).is_err() {
-                last_error = "OpenClipboard 被占用".into();
+                if last {
+                    return Err("OpenClipboard 被占用".into());
+                }
                 continue;
             }
+            let owner_pid = GetClipboardOwner().ok().and_then(window_pid);
+            let foreground_matches = notification_seq != 0
+                && GetClipboardSequenceNumber() == notification_seq;
             let result = read_open_content();
+            let seq = GetClipboardSequenceNumber();
             let _ = CloseClipboard();
-            match result {
-                // 通知可能早于其它程序把数据放好，读到空内容时再试几次。
-                Ok(content) if content.is_empty() && !last => continue,
-                other => return other,
+            let content = result?;
+            if !content.is_empty() {
+                // 重试期间剪贴板若已变化，前台窗口快照属于上一条通知。
+                let source_exe = owner_pid
+                    .or(foreground_pid.filter(|_| foreground_matches))
+                    .and_then(process_exe);
+                return Ok(Some(AppEvent::Clipboard {
+                    content,
+                    seq,
+                    source_exe,
+                }));
             }
         }
     }
-    if last_error.is_empty() {
-        Ok(ClipboardCapture::Text(String::new()))
-    } else {
-        Err(last_error)
+    Ok(None)
+}
+
+fn window_pid(window: HWND) -> Option<u32> {
+    if window.is_invalid() {
+        return None;
     }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+fn process_exe(pid: u32) -> Option<String> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // 容纳 Windows 长路径。查询失败时仍然关闭进程句柄。
+    let mut path = vec![0u16; 32_768];
+    let mut len = path.len() as u32;
+    let result = unsafe {
+        let result = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        result
+    };
+    result.ok()?;
+    (len != 0).then(|| String::from_utf16_lossy(&path[..len as usize]))
 }
 
 fn has_recordable_format() -> bool {
@@ -597,6 +639,17 @@ unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_source_lookup_resolves_a_process_executable() {
+        let source = process_exe(std::process::id()).unwrap();
+        let source = std::path::Path::new(&source);
+        assert!(source.is_absolute());
+        assert_eq!(
+            source.file_name(),
+            std::env::current_exe().unwrap().file_name(),
+        );
+    }
 
     /// 构造 DROPFILES 内存块：20 字节头 + 双空终止的路径列表。
     fn hdrop_bytes(paths: &[&str], wide: bool) -> Vec<u8> {

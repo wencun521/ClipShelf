@@ -128,13 +128,12 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
         always_on_top,
     });
 
-    const WINDOW_WIDTH: u32 = 345;
     let options = Options::new("ClipShelf")
         .decorations(false)
         .appearance(appearance)
         .always_on_top(always_on_top)
-        .size(WINDOW_WIDTH, 640)
-        .min_size(WINDOW_WIDTH, 440)
+        .size(440, 640)
+        .min_size(345, 440)
         .centered()
         .icon(ui::brand::icon().clone())
         .app_id(APP_ID);
@@ -155,11 +154,15 @@ fn run_console() -> Result<(), Box<dyn Error>> {
 
     while let Ok(event) = event_rx.recv() {
         match event {
-            AppEvent::Clipboard { content, seq } => {
+            AppEvent::Clipboard {
+                content,
+                seq,
+                source_exe,
+            } => {
                 if content.is_empty() || session.is_internal_write(seq, &content) {
                     continue;
                 }
-                match session.upsert(&content) {
+                match session.upsert(&content, source_exe) {
                     Ok(Reply::Upserted {
                         item,
                         is_new,

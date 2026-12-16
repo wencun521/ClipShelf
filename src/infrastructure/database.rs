@@ -73,6 +73,7 @@ pub struct Stats {
 pub enum Command {
     Upsert {
         item: NewItem,
+        source_exe: Option<String>,
         reply: Sender<Reply>,
     },
     List {
@@ -181,8 +182,15 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
     }
     while let Ok(command) = rx.recv() {
         match command {
-            Command::Upsert { item, reply } => {
-                respond(reply, upsert(conn.as_mut().expect("数据库连接"), item));
+            Command::Upsert {
+                item,
+                source_exe,
+                reply,
+            } => {
+                respond(
+                    reply,
+                    upsert(conn.as_mut().expect("数据库连接"), item, source_exe.as_deref()),
+                );
             }
             Command::List {
                 offset,
@@ -434,6 +442,14 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 5 {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE history_items ADD COLUMN source_exe TEXT;
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -466,6 +482,7 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
         id: row.get("id")?,
         kind: ItemKind::from_code(row.get("kind")?),
         content: row.get("content")?,
+        source_exe: row.get("source_exe")?,
         image_width: row.get::<_, i64>("image_width")?.max(0) as u32,
         image_height: row.get::<_, i64>("image_height")?.max(0) as u32,
         byte_size: row.get::<_, i64>("byte_size")?.max(0) as u64,
@@ -488,10 +505,10 @@ fn row_to_full_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
 
 /// 列表查询不带原图，避免把大块 BLOB 读进内存。
 const COLUMNS: &str =
-    "id, kind, content, image_width, image_height, byte_size, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite";
-const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, byte_size, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, image_png";
+    "id, kind, content, image_width, image_height, byte_size, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe";
+const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, byte_size, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe, image_png";
 
-fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
+fn upsert(conn: &mut Connection, item: NewItem, source_exe: Option<&str>) -> Result<Reply, String> {
     let (kind, content, hash, image, byte_size) = match item {
         NewItem::Text(text) => {
             if !is_recordable(&text) {
@@ -537,9 +554,9 @@ fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
         Some(id) => {
             tx.execute(
                 "UPDATE history_items
-                    SET last_copied_at = ?1, copy_count = copy_count + 1, byte_size = ?3
+                    SET last_copied_at = ?1, copy_count = copy_count + 1, byte_size = ?3, source_exe = ?4
                   WHERE id = ?2",
-                params![timestamp, id, byte_size as i64],
+                params![timestamp, id, byte_size as i64, source_exe],
             )
             .map_err(to_msg)?;
             (id, false)
@@ -557,8 +574,9 @@ fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
             tx.execute(
                 "INSERT INTO history_items
                     (kind, content, content_hash, image_png, thumb_png, image_width,
-                     image_height, byte_size, created_at, last_copied_at, copy_count, is_pinned)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, 0)",
+                     image_height, byte_size, created_at, last_copied_at, copy_count, is_pinned,
+                     source_exe)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, 0, ?10)",
                 params![
                     kind.code(),
                     content,
@@ -568,7 +586,8 @@ fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
                     width,
                     height,
                     byte_size as i64,
-                    timestamp
+                    timestamp,
+                    source_exe,
                 ],
             )
             .map_err(to_msg)?;
@@ -818,6 +837,32 @@ mod tests {
         NewItem::Text(value.to_string())
     }
 
+    fn upsert(conn: &mut Connection, item: NewItem) -> Result<Reply, String> {
+        super::upsert(conn, item, None)
+    }
+
+    #[test]
+    fn source_follows_the_most_recent_copy_of_a_record() {
+        let mut conn = memory_db();
+        let first = r"C:\Windows\explorer.exe";
+        let second = r"C:\Apps\Editor\editor.exe";
+        let mut id = None;
+        for (index, source) in [Some(first), Some(second), None].into_iter().enumerate() {
+            let Reply::Upserted { item, is_new, .. } =
+                super::upsert(&mut conn, text("相同内容"), source).unwrap()
+            else {
+                panic!("unexpected reply");
+            };
+            assert_eq!(item.id, *id.get_or_insert(item.id));
+            assert_eq!(is_new, index == 0);
+            assert_eq!(item.source_exe.as_deref(), source);
+            assert_eq!(
+                get(&conn, item.id).unwrap().unwrap().source_exe.as_deref(),
+                source,
+            );
+        }
+    }
+
     #[test]
     fn dedup_updates_instead_of_inserting() {
         let mut conn = memory_db();
@@ -995,10 +1040,11 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let item = get(&conn, 1).unwrap().unwrap();
         assert_eq!(item.kind, ItemKind::Text);
         assert_eq!(item.content, "旧记录");
+        assert!(item.source_exe.is_none());
         assert_eq!(item.byte_size, 0);
         assert!(!item.is_favorite);
         assert!(item.thumbnail.is_none());

@@ -1,10 +1,13 @@
 //! 历史窗口：搜索、筛选、列表、详情抽屉与清空确认。
 
+use std::path::Path;
+
 use cpui::{Color, IconName, Key, Ui};
 
 use crate::app::{Action, Filter, HistoryApp, RowView};
 use crate::domain::ItemKind;
 use crate::infrastructure::database::Stats;
+use crate::infrastructure::windows::shell_icon;
 use crate::ui::item_menu::{self, MenuChoice, MenuTarget};
 
 const ROW_HEIGHT: f32 = 80.0;
@@ -85,6 +88,29 @@ fn row_visual(ui: &mut Ui<'_>, row: &RowView) {
                 ui.icon(icon).size(21).text_color(tone);
             }
         });
+}
+
+fn row_icons(ui: &mut Ui<'_>, row: &RowView) {
+    let Some(path) = row.source_exe.as_deref().map(Path::new) else {
+        row_visual(ui, row);
+        return;
+    };
+    let Some(app_name) = path.file_stem().and_then(|name| name.to_str()) else {
+        row_visual(ui, row);
+        return;
+    };
+    let icon = shell_icon::for_path(path);
+    ui.column().w(48).h(64).items_start().gap(4).children(|ui| {
+        let (_, response) = ui.row().w(18).h(18).center().children_with_response(|ui| {
+            if let Some(icon) = &icon {
+                ui.image(icon).size(16, 16).alt(app_name);
+            } else {
+                ui.icon(IconName::Monitor).size(14).aria_label(app_name);
+            }
+        });
+        ui.tooltip(&response, format_args!("来源应用 · {app_name}"));
+        row_visual(ui, row);
+    });
 }
 
 fn row_actions(ui: &mut Ui<'_>, row: &RowView) -> Option<MenuChoice> {
@@ -290,7 +316,7 @@ impl HistoryApp {
                         theme.background
                     };
 
-                    ui.row().fill().px(10).py(1).children(|ui| {
+                    ui.row().fill().px(6).py(1).children(|ui| {
                         let mut container = ui
                             .row()
                             .fill()
@@ -315,23 +341,31 @@ impl HistoryApp {
                                 .rounded(2)
                                 .bg(stripe)
                                 .children(|_| {});
-                            row_visual(ui, row);
-                            ui.column().w_fill().min_w(0).gap(6).children(|ui| {
-                                // 首行固定高度，悬停时只收窄标题，右侧按钮不挤占第二行。
+                            row_icons(ui, row);
+                            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                                // 限制预览区的宽度，让长网址在行内折行。
+                                ui.row().w_fill().overflow_hidden().children(|ui| {
+                                    ui.text(&row.preview)
+                                        .text_size(12)
+                                        .line_height(15)
+                                        .font_semibold()
+                                        .w(cpui::Sizing::Percent(1.0))
+                                        .line_clamp(3)
+                                        .tooltip(&row.preview);
+                                });
+                                // 时间和操作共用底部一行，悬停时预览的宽度不变。
                                 ui.row()
                                     .w_fill()
                                     .h(theme.control_height_sm)
                                     .items_center()
                                     .gap(2)
                                     .children(|ui| {
-                                        ui.text(&row.preview)
-                                            .text_size(14)
-                                            .font_semibold()
+                                        ui.text(&row.meta)
+                                            .muted()
+                                            .text_size(11)
                                             .w_fill()
                                             .truncate()
-                                            .tooltip(&row.preview);
-                                        // 置顶与收藏是常驻状态：图标固定在时间左侧，
-                                        // 悬停时只是把时间换成按钮，图标不消失。
+                                            .tooltip(&row.meta);
                                         if row.pinned {
                                             ui.icon(IconName::Pin)
                                                 .size(12)
@@ -344,7 +378,6 @@ impl HistoryApp {
                                                 .text_color(theme.accent)
                                                 .aria_label("收藏");
                                         }
-                                        // 右上角默认显示绝对时间，悬停后由操作按钮替换。
                                         if show_actions {
                                             match row_actions(ui, row) {
                                                 Some(MenuChoice::Action(next)) => {
@@ -358,19 +391,11 @@ impl HistoryApp {
                                         } else {
                                             ui.text(&row.time)
                                                 .muted()
-                                                .text_size(12)
+                                                .text_size(11)
                                                 .tabular_nums(true)
                                                 .truncate();
                                         }
                                     });
-                                ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                    ui.text(&row.meta)
-                                        .muted()
-                                        .text_size(12)
-                                        .w_fill()
-                                        .truncate()
-                                        .tooltip(&row.meta);
-                                });
                             });
                         });
 
@@ -618,6 +643,9 @@ impl HistoryApp {
                     ui.text("本机会完整保存你复制的文本，包括密码、验证码和令牌。")
                         .font_semibold();
                     ui.text("数据库未加密，只存在这台电脑上，既不上传也不写入日志。")
+                        .muted()
+                        .text_sm();
+                    ui.text("识别到的来源应用路径也会保存在本机数据库中。")
                         .muted()
                         .text_sm();
                     ui.text("复制敏感内容前，先用托盘菜单或标题栏的暂停按钮停止记录；随时可以删除单条或清空历史。")

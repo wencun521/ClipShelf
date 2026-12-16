@@ -7,7 +7,11 @@ use crate::domain::ClipboardCapture;
 #[derive(Debug)]
 pub enum AppEvent {
     /// 监听线程收到剪贴板变化，已读出内容和当时的剪贴板序列号。
-    Clipboard { content: ClipboardCapture, seq: u32 },
+    Clipboard {
+        content: ClipboardCapture,
+        seq: u32,
+        source_exe: Option<String>,
+    },
     /// 剪贴板读取失败，只含诊断信息。
     ClipboardReadFailed(String),
     /// 监听窗口注册完成，可以开始接收通知。
