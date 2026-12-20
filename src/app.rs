@@ -42,8 +42,8 @@ pub(crate) const CAPACITY_MAX: i64 = 100_000;
 
 /// 托盘右键菜单所在的小窗口。
 const TRAY_MENU_WINDOW: &str = "tray-menu";
-/// 托盘菜单的窗口尺寸，逻辑像素。
-const TRAY_MENU_SIZE: (f32, f32) = (216.0, 158.0);
+/// 托盘菜单的窗口尺寸，逻辑像素。高度为 4 行 × 28 + 分隔线 9 + 上下内边距 8。
+const TRAY_MENU_SIZE: (f32, f32) = (216.0, 129.0);
 
 /// 独立的设置窗口：左侧分类导航，右侧设置内容。
 const SETTINGS_WINDOW: &str = "settings";
