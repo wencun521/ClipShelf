@@ -24,7 +24,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: >-
-          gh release create $env:GITHUB_REF_NAME
-          target/x86_64-pc-windows-msvc/release/clipboard-history.exe
-          --verify-tag --generate-notes
+        run: |
+          $notes = "docs/releases/${env:GITHUB_REF_NAME}.md"
+          $asset = 'target/x86_64-pc-windows-msvc/release/clipboard-history.exe'
+          if (Test-Path -LiteralPath $notes -PathType Leaf) {
+            gh release create $env:GITHUB_REF_NAME $asset --verify-tag --notes-file $notes
+          } else {
+            gh release create $env:GITHUB_REF_NAME $asset --verify-tag --generate-notes
+          }

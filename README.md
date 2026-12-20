@@ -142,9 +142,12 @@ cargo run --release
 ## 开发与验证
 
 ```powershell
+cargo fmt --all --check
 cargo test --locked
 cargo run --locked --release
 ```
+
+应用交互测试位于 [src/app/tests.rs](src/app/tests.rs)，SQLite 测试位于 [src/infrastructure/database/tests.rs](src/infrastructure/database/tests.rs)。历史记录操作位于 [src/app/record_actions.rs](src/app/record_actions.rs)，详情和备注弹窗位于 [src/ui/history/detail.rs](src/ui/history/detail.rs)。
 
 测试覆盖去重、收藏与类型筛选、备注编辑与搜索、最小窗口下的详情操作、容量与过期清理、搜索转义、重新呼出时的搜索焦点、定时暂停的取消与恢复、路径解析、文件列表与位图解析、缩略图生成、WIC 图片解码、数据库迁移、备份与恢复、来源应用记录和排除、粘贴目标校验、主题偏好、窗口固定偏好与存储迁移。手测时建议使用隔离数据库，避免影响日常记录：
 
@@ -164,13 +167,13 @@ cargo run --locked --release
 ## 自动测试与发布
 
 - 分支推送和拉取请求会在 GitHub Actions 的 Windows 环境运行 `cargo test --locked`。也可以在 Actions 页手动运行 **Windows CI**。
-- 推送 `v主版本.次版本.修订号` 形式的 Git 标签后，**Windows Release** 会先运行测试，再编译 Windows x64 版并将 `clipboard-history.exe` 上传到 GitHub Releases。
+- 推送 `v主版本.次版本.修订号` 形式的 Git 标签后，**Windows Release** 会先运行测试，再编译 Windows x64 版并将 `clipboard-history.exe` 上传到 GitHub Releases。发布说明优先使用 `docs/releases/<标签>.md`，缺少该文件时由 GitHub 自动生成。
 
-发版时，在包含本次发布内容的提交上创建并推送版本标签。将下面的 `v0.2.0` 替换为要发布的版本。
+发版前同步更新 `Cargo.toml` 和 `Cargo.lock` 中的应用版本，在 `docs/releases/` 中按「新增」「改进」「修复」撰写本次实际发生的变更，并附上与上一个已发布版本的比较链接。提交后，在该提交上创建并推送版本标签。将下面的 `v0.5.2` 替换为要发布的版本。
 
 ```powershell
-git tag -a v0.2.0 -m "ClipShelf v0.2.0"
-git push origin v0.2.0
+git tag -a v0.5.2 -m "ClipShelf v0.5.2"
+git push origin v0.5.2
 ```
 
 ## 致谢

@@ -5,6 +5,7 @@
 # Local design notes (kept on disk, not published)
 /docs/*.md
 /docs/**/*.md
+!/docs/releases/v*.md
 
 # Local tooling
 .idea/
