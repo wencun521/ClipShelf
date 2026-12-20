@@ -158,6 +158,7 @@ fn run_console() -> Result<(), Box<dyn Error>> {
                 content,
                 seq,
                 source_exe,
+                ..
             } => {
                 if content.is_empty() || session.is_internal_write(seq, &content) {
                     continue;

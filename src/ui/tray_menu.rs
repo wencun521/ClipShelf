@@ -9,6 +9,7 @@ use crate::app::HistoryApp;
 enum Action {
     Open,
     TogglePause,
+    TimedPause,
     Settings,
     Quit,
 }
@@ -53,6 +54,13 @@ impl HistoryApp {
                 {
                     action = Some(Action::TogglePause);
                 }
+                if self.timed_pause_enabled
+                    && ui.menu_item(format_args!("暂停 {} 分钟", self.timed_pause_minutes))
+                        .icon(IconName::Pause)
+                        .clicked()
+                {
+                    action = Some(Action::TimedPause);
+                }
                 if ui.menu_item("设置…").icon(IconName::Settings).clicked() {
                     action = Some(Action::Settings);
                 }
@@ -67,6 +75,7 @@ impl HistoryApp {
             match action {
                 Action::Open => self.show_main_pending = true,
                 Action::TogglePause => self.toggle_pause(),
+                Action::TimedPause => self.pause_for(ui.waker()),
                 Action::Settings => self.request_settings(ui),
                 Action::Quit => self.quit_pending = true,
             }

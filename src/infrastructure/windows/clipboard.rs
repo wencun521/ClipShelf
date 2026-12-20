@@ -9,7 +9,7 @@
 
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -196,6 +196,7 @@ unsafe fn read_open_clipboard() -> Result<String, String> {
 
 /// 在同一次打开剪贴板期间采集正文、所有者和序列号。
 fn read_clipboard() -> Result<Option<AppEvent>, String> {
+    let observed_at = Instant::now();
     let notification_seq = unsafe { GetClipboardSequenceNumber() };
     let foreground_pid = window_pid(unsafe { GetForegroundWindow() })
         .filter(|pid| *pid != std::process::id());
@@ -233,6 +234,7 @@ fn read_clipboard() -> Result<Option<AppEvent>, String> {
                     content,
                     seq,
                     source_exe,
+                    observed_at,
                 }));
             }
         }

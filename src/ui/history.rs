@@ -171,7 +171,7 @@ impl HistoryApp {
                 .bg(theme.muted)
                 .focus_within(|style| style.bg(theme.muted.mix(theme.accent, 0.05)))
                 .children(|ui| {
-                    query_changed = ui
+                    let search = ui
                         .text_input(&mut self.query)
                         .unframed()
                         .placeholder("搜索剪贴板…")
@@ -179,7 +179,12 @@ impl HistoryApp {
                         .autofocus()
                         .clearable()
                         .w_fill()
-                        .changed();
+                        .response();
+                    if self.focus_search_pending && ui.window_focused() && !self.privacy_pending {
+                        ui.focus(&search);
+                        self.focus_search_pending = false;
+                    }
+                    query_changed = search.changed();
                 });
         });
         if query_changed {

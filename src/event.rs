@@ -1,6 +1,7 @@
 //! 进程内事件：Windows 监听线程与标准输入线程都会向主循环投递事件。
 
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use crate::domain::ClipboardCapture;
 
@@ -11,6 +12,7 @@ pub enum AppEvent {
         content: ClipboardCapture,
         seq: u32,
         source_exe: Option<String>,
+        observed_at: Instant,
     },
     /// 剪贴板读取失败，只含诊断信息。
     ClipboardReadFailed(String),

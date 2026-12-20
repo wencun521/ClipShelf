@@ -1,7 +1,8 @@
 //! CPUI 应用：历史窗口、托盘、全局快捷键、单实例，以及剪贴板事件汇入。
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use cpui::{
     App, AppControl, Appearance, Bitmap, FileDialog, FileDialogOutcome, IconName, Options, Shortcut,
@@ -34,6 +35,10 @@ pub(crate) const APPEARANCE_SETTING: &str = "appearance";
 /// 设置表里保存的窗口固定偏好，值为 `1` 或 `0`。
 pub(crate) const ALWAYS_ON_TOP_SETTING: &str = "always_on_top";
 const HIDE_ON_BLUR_SETTING: &str = "hide_on_blur";
+const TIMED_PAUSE_ENABLED_SETTING: &str = "timed_pause_enabled";
+const TIMED_PAUSE_MINUTES_SETTING: &str = "timed_pause_minutes";
+const DEFAULT_TIMED_PAUSE_MINUTES: i64 = 15;
+pub(crate) const TIMED_PAUSE_RANGE: std::ops::RangeInclusive<i64> = 1..=1_440;
 pub(crate) const DEFAULT_SHORTCUT: &str = "mod-shift-v";
 const SHORTCUT_DESCRIPTION: &str = "唤出 ClipShelf";
 
@@ -43,8 +48,9 @@ pub(crate) const CAPACITY_MAX: i64 = 100_000;
 
 /// 托盘右键菜单所在的小窗口。
 const TRAY_MENU_WINDOW: &str = "tray-menu";
-/// 托盘菜单的窗口尺寸，逻辑像素。高度为 4 行 × 28 + 分隔线 9 + 上下内边距 8。
+/// 托盘菜单的宽和基础高度，定时暂停启用时增加一行。
 const TRAY_MENU_SIZE: (f32, f32) = (216.0, 129.0);
+const RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(3_600);
 
 /// 独立的设置窗口：左侧分类导航，右侧设置内容。
 const SETTINGS_WINDOW: &str = "settings";
@@ -78,6 +84,7 @@ impl Filter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     Shortcut,
+    Recording,
     ExcludedApps,
     Capacity,
     Storage,
@@ -192,6 +199,9 @@ pub struct HistoryApp {
     /// 设置页展示的容量上限与改动反馈。
     pub(crate) capacity: i64,
     pub(crate) capacity_status: String,
+    pub(crate) retention_days: i64,
+    pub(crate) retention_status: String,
+    retention_timer: Option<BackgroundDeadline>,
     /// 开机启动的当前状态与改动反馈。
     pub(crate) autostart: bool,
     pub(crate) autostart_status: String,
@@ -203,6 +213,7 @@ pub struct HistoryApp {
     pub(crate) hide_on_blur: bool,
     pub(crate) hide_on_blur_status: String,
     main_window_focused: bool,
+    pub(crate) focus_search_pending: bool,
     /// 存储设置：当前数据库位置、是否由环境变量固定，以及改动反馈。
     pub(crate) storage_path: String,
     pub(crate) storage_locked: bool,
@@ -225,6 +236,11 @@ pub struct HistoryApp {
     pub(crate) selected: usize,
     pub(crate) status: String,
     pub(crate) paused: bool,
+    pub(crate) timed_pause_enabled: bool,
+    pub(crate) timed_pause_minutes: i64,
+    pub(crate) timed_pause_status: String,
+    pause_timer: Option<BackgroundDeadline>,
+    resumed_at: Option<Instant>,
     pub(crate) detail_item: Option<HistoryItem>,
     /// 图片记录详情里的大图，打开详情时解码一次。
     pub(crate) detail_bitmap: Option<Bitmap>,
@@ -244,6 +260,31 @@ pub struct HistoryApp {
     paste_keeps_open: bool,
     hide_requested: bool,
     quitting: bool,
+}
+
+/// 即使所有窗口都隐藏，也能在到期时唤醒主循环。丢弃计时器会取消等待。
+struct BackgroundDeadline {
+    at: Instant,
+    _cancel: Sender<()>,
+}
+
+impl BackgroundDeadline {
+    fn start(delay: Duration, waker: Waker) -> Self {
+        let at = Instant::now() + delay;
+        let (cancel, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            if matches!(
+                receiver.recv_timeout(at.saturating_duration_since(Instant::now())),
+                Err(RecvTimeoutError::Timeout)
+            ) {
+                waker.wake();
+            }
+        });
+        Self {
+            at,
+            _cancel: cancel,
+        }
+    }
 }
 
 pub struct Setup {
@@ -279,6 +320,20 @@ impl HistoryApp {
             .flatten()
             .as_deref()
             == Some("1");
+        let retention_days = database::retention_days(
+            setup
+                .session
+                .setting(database::RETENTION_SETTING)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let timed_pause_enabled = setup.session.setting(TIMED_PAUSE_ENABLED_SETTING)
+            .ok().flatten().as_deref() != Some("0");
+        let timed_pause_minutes = setup.session.setting(TIMED_PAUSE_MINUTES_SETTING)
+            .ok().flatten().and_then(|value| value.parse().ok())
+            .filter(|minutes| TIMED_PAUSE_RANGE.contains(minutes))
+            .unwrap_or(DEFAULT_TIMED_PAUSE_MINUTES);
         Self {
             session: setup.session,
             events: setup.events,
@@ -293,6 +348,9 @@ impl HistoryApp {
             excluded_apps_status: String::new(),
             capacity: database::DEFAULT_CAPACITY,
             capacity_status: String::new(),
+            retention_days,
+            retention_status: String::new(),
+            retention_timer: None,
             autostart: false,
             autostart_status: String::new(),
             appearance: setup.appearance,
@@ -301,6 +359,7 @@ impl HistoryApp {
             hide_on_blur,
             hide_on_blur_status: String::new(),
             main_window_focused: false,
+            focus_search_pending: true,
             storage_path: String::new(),
             storage_locked: false,
             storage_status: String::new(),
@@ -321,6 +380,11 @@ impl HistoryApp {
             selected: 0,
             status,
             paused: false,
+            timed_pause_enabled,
+            timed_pause_minutes,
+            timed_pause_status: String::new(),
+            pause_timer: None,
+            resumed_at: None,
             detail_item: None,
             detail_bitmap: None,
             previews: Default::default(),
@@ -654,12 +718,74 @@ impl HistoryApp {
     }
 
     pub(crate) fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
-        self.status = if self.paused {
-            "已暂停记录".to_string()
+        if self.paused {
+            self.resume_recording(Instant::now());
         } else {
-            "监听中".to_string()
+            self.paused = true;
+            self.status = "已暂停记录".into();
+        }
+    }
+
+    pub(crate) fn pause_for(&mut self, waker: Waker) {
+        if !self.timed_pause_enabled {
+            return;
+        }
+        self.paused = true;
+        self.pause_timer = Some(BackgroundDeadline::start(
+            Duration::from_secs(self.timed_pause_minutes as u64 * 60),
+            waker,
+        ));
+        self.status = "已启用定时暂停".into();
+    }
+
+    pub(crate) fn timed_pause_active(&self) -> bool {
+        self.pause_timer.is_some()
+    }
+
+    pub(crate) fn cancel_timed_pause(&mut self) {
+        if self.timed_pause_active() {
+            self.resume_recording(Instant::now());
+            self.timed_pause_status = "已取消定时暂停，恢复记录".into();
+        }
+    }
+
+    pub(crate) fn apply_timed_pause_enabled(&mut self, enabled: bool) {
+        let value = if enabled { "1" } else { "0" };
+        if let Err(err) = self.session.set_setting(TIMED_PAUSE_ENABLED_SETTING, value) {
+            self.timed_pause_status = format!("保存失败：{err}");
+            return;
+        }
+        self.timed_pause_enabled = enabled;
+        self.timed_pause_status.clear();
+        if !enabled {
+            self.cancel_timed_pause();
+        }
+    }
+
+    pub(crate) fn apply_timed_pause_minutes(&mut self, minutes: i64) {
+        let minutes = minutes.clamp(*TIMED_PAUSE_RANGE.start(), *TIMED_PAUSE_RANGE.end());
+        self.timed_pause_status = match self.session.set_setting(TIMED_PAUSE_MINUTES_SETTING, &minutes.to_string()) {
+            Ok(()) => {
+                self.timed_pause_minutes = minutes;
+                format!("已保存，下次定时暂停 {minutes} 分钟")
+            }
+            Err(err) => format!("保存失败：{err}"),
         };
+    }
+
+    fn resume_recording(&mut self, at: Instant) {
+        self.paused = false;
+        self.pause_timer = None;
+        self.resumed_at = Some(at);
+        self.status = "监听中".into();
+    }
+
+    fn expire_pause(&mut self, now: Instant) {
+        if let Some(timer) = &self.pause_timer
+            && now >= timer.at
+        {
+            self.resume_recording(timer.at);
+        }
     }
 
     fn wire_sources(&mut self, app: &mut AppControl<'_>) {
@@ -688,6 +814,7 @@ impl HistoryApp {
         self.paste_keeps_open = false;
         self.menu_row_id = None;
         self.hovered_row = None;
+        self.focus_search_pending = true;
         self.dirty = true;
         app.show_window(Window::MAIN);
         app.focus_window(Window::MAIN);
@@ -695,7 +822,8 @@ impl HistoryApp {
 
     /// 在鼠标位置打开 CPUI 绘制的托盘菜单窗口。
     fn open_tray_menu(&mut self, app: &mut AppControl<'_>, cursor_x: i32, cursor_y: i32) {
-        let (x, y) = tray_menu_position(cursor_x, cursor_y);
+        let height = TRAY_MENU_SIZE.1 + if self.timed_pause_enabled { 28.0 } else { 0.0 };
+        let (x, y) = tray_menu_position(cursor_x, cursor_y, height);
         self.tray_menu_focused = false;
         self.dismiss_detail();
         let options = Options::new("ClipShelf")
@@ -706,7 +834,7 @@ impl HistoryApp {
             .focused(true)
             .appearance(self.appearance)
             .position(x, y)
-            .size(TRAY_MENU_SIZE.0, TRAY_MENU_SIZE.1);
+            .size(TRAY_MENU_SIZE.0, height);
         app.open_window(Window::named(TRAY_MENU_WINDOW), options);
     }
 
@@ -742,6 +870,8 @@ impl HistoryApp {
         self.menu_row_id = None;
         self.shortcut_status.clear();
         self.capacity_status.clear();
+        self.retention_status.clear();
+        self.timed_pause_status.clear();
         self.autostart_status.clear();
         self.appearance_status.clear();
         self.hide_on_blur_status.clear();
@@ -772,6 +902,16 @@ impl HistoryApp {
             .flatten()
             .and_then(|value| value.parse().ok())
             .unwrap_or(database::DEFAULT_CAPACITY);
+        self.retention_days = database::retention_days(
+            self.session
+                .setting(database::RETENTION_SETTING)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        if self.retention_days == 0 {
+            self.retention_timer = None;
+        }
         self.excluded_apps_status.clear();
         match self.session.excluded_apps() {
             Ok(apps) => self.excluded_apps = apps,
@@ -911,6 +1051,27 @@ impl HistoryApp {
             }
             Err(err) => self.capacity_status = format!("已保存，但清理失败：{err}"),
         }
+    }
+
+    pub(crate) fn apply_retention(&mut self, days: i64) {
+        self.retention_status = match self.session.set_retention(days) {
+            Ok(affected) => {
+                self.retention_days = days;
+                self.retention_timer = None;
+                if affected != 0 {
+                    self.refresh();
+                }
+                if let Some(waker) = &self.waker {
+                    waker.wake();
+                }
+                if affected == 0 {
+                    "已保存保留期限".into()
+                } else {
+                    format!("已保存保留期限，清理 {affected} 条过期记录")
+                }
+            }
+            Err(err) => format!("保存失败：{err}"),
+        };
     }
 
     /// 写入或删除当前用户的启动项；失败时保留原来的开关状态。
@@ -1069,6 +1230,21 @@ impl App for HistoryApp {
             self.wire_sources(app);
         }
 
+        let now = Instant::now();
+        self.expire_pause(now);
+        if self.retention_days != 0
+            && self.retention_timer.as_ref().is_none_or(|timer| now >= timer.at)
+        {
+            match self.session.trim_expired() {
+                Ok(affected) => self.dirty |= affected != 0,
+                Err(err) => self.status = format!("清理过期记录失败：{err}"),
+            }
+            self.retention_timer = Some(BackgroundDeadline::start(
+                RETENTION_CHECK_INTERVAL,
+                app.waker(),
+            ));
+        }
+
         for activation in self.instance.activations() {
             let _ = activation.args();
             self.show_window(app);
@@ -1113,10 +1289,14 @@ impl App for HistoryApp {
                     content,
                     seq,
                     source_exe,
+                    observed_at,
                 } => {
                     // 空通知（剪贴板被短暂清空、或只有富文本）先忽略，
                     // 且不能消耗写回抑制，否则紧随其后的真实回显会被重复记录。
-                    if self.paused || content.is_empty() {
+                    if self.paused
+                        || self.resumed_at.is_some_and(|at| observed_at < at)
+                        || content.is_empty()
+                    {
                         continue;
                     }
                     if self.session.is_internal_write(seq, &content) {
@@ -1232,7 +1412,7 @@ pub(crate) fn always_on_top_from_setting(value: Option<&str>) -> bool {
 }
 
 /// 把屏幕物理坐标换算成 CPUI 的逻辑坐标，并把菜单完整放进工作区。
-fn tray_menu_position(cursor_x: i32, cursor_y: i32) -> (f32, f32) {
+fn tray_menu_position(cursor_x: i32, cursor_y: i32, menu_height: f32) -> (f32, f32) {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -1260,7 +1440,7 @@ fn tray_menu_position(cursor_x: i32, cursor_y: i32) -> (f32, f32) {
     }
     let scale = (dpi as f32 / 96.0).max(0.5);
     let width = TRAY_MENU_SIZE.0 * scale;
-    let height = TRAY_MENU_SIZE.1 * scale;
+    let height = menu_height * scale;
     let (mut x, mut y) = (cursor_x as f32, cursor_y as f32 - height);
     if let Some(work) = work {
         let (left, top) = (work.left as f32, work.top as f32);
@@ -1336,15 +1516,13 @@ mod tests {
         assert!(!always_on_top_from_setting(None));
     }
 
-    #[test]
-    fn main_window_hides_on_focus_loss_only_when_enabled() {
+    fn with_test_app(id: &str, test: impl FnOnce(&mut HistoryApp)) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.db");
         let connection = database::open(&path).unwrap();
         let (commands, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || database::run(connection, path, receiver));
         let (_, events) = std::sync::mpsc::channel();
-        let id = "com.local.clipboard-history-focus-test";
         let cpui_desktop::Acquired::Held(instance) = SingleInstance::acquire(id).unwrap() else {
             panic!("test instance should be available");
         };
@@ -1358,6 +1536,17 @@ mod tests {
             appearance: Appearance::System,
             always_on_top: false,
         });
+        test(&mut app);
+        drop(app);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn main_window_hides_on_focus_loss_only_when_enabled() {
+        with_test_app("com.local.clipboard-history-focus-test", check_hide_on_blur);
+    }
+
+    fn check_hide_on_blur(app: &mut HistoryApp) {
         let mut context = cpui::Context::new(cpui::Theme::light());
         let mut target = cpui::Offscreen::new(440.0, 640.0, 1.0).unwrap();
         let mut hides = |app: &mut HistoryApp, focused| {
@@ -1365,31 +1554,83 @@ mod tests {
             context.frame(&mut target, app).hide_window
         };
 
-        assert!(!hides(&mut app, true));
-        assert!(!hides(&mut app, false));
+        assert!(!hides(app, true));
+        assert!(!hides(app, false));
         app.apply_hide_on_blur(true);
         assert_eq!(
             app.session.setting(HIDE_ON_BLUR_SETTING).unwrap().as_deref(),
             Some("1")
         );
-        assert!(!hides(&mut app, false));
-        assert!(!hides(&mut app, true));
-        assert!(hides(&mut app, false));
-        assert!(!hides(&mut app, false));
+        assert!(!hides(app, false));
+        assert!(!hides(app, true));
+        assert!(hides(app, false));
+        assert!(!hides(app, false));
 
-        assert!(!hides(&mut app, true));
+        assert!(!hides(app, true));
         app.pending_image_save = Some(1);
-        assert!(!hides(&mut app, false));
+        assert!(!hides(app, false));
         app.pending_image_save = None;
-        assert!(!hides(&mut app, true));
-        assert!(hides(&mut app, false));
+        assert!(!hides(app, true));
+        assert!(hides(app, false));
 
         app.apply_hide_on_blur(false);
-        assert!(!hides(&mut app, true));
-        assert!(!hides(&mut app, false));
+        assert!(!hides(app, true));
+        assert!(!hides(app, false));
+    }
 
-        drop(app);
-        worker.join().unwrap();
+    #[test]
+    fn reopening_history_returns_keyboard_focus_to_search() {
+        with_test_app("com.local.clipboard-history-search-test", |app| {
+            app.acknowledge_privacy();
+            let mut context = cpui::Context::new(cpui::Theme::light());
+            let mut target = cpui::Offscreen::new(440.0, 640.0, 1.0).unwrap();
+            assert!(context.frame(&mut target, app).ime);
+            context.input.push_key(cpui::Key::Tab);
+            assert!(!context.frame(&mut target, app).ime);
+
+            cpui::doctest::update(|control| app.show_window(control));
+            assert!(context.frame(&mut target, app).ime);
+            context.input.text.push_str("剪贴板");
+            context.frame(&mut target, app);
+            assert_eq!(app.query, "剪贴板");
+        });
+    }
+
+    #[test]
+    fn timed_pause_can_be_extended_or_resumed_early() {
+        with_test_app("com.local.clipboard-history-pause-test", |app| {
+            let waker = Waker::new(|| {});
+            app.apply_timed_pause_minutes(5);
+            app.pause_for(waker.clone());
+            let first_deadline = app.pause_timer.as_ref().unwrap().at;
+            app.apply_timed_pause_minutes(15);
+            assert_eq!(app.pause_timer.as_ref().unwrap().at, first_deadline);
+            app.pause_for(waker.clone());
+            let deadline = app.pause_timer.as_ref().unwrap().at;
+
+            app.expire_pause(first_deadline);
+            assert!(app.paused);
+            app.expire_pause(deadline);
+            assert!(!app.paused);
+            assert_eq!(app.resumed_at, Some(deadline));
+
+            app.pause_for(waker.clone());
+            app.cancel_timed_pause();
+            assert!(!app.paused);
+            assert!(app.pause_timer.is_none());
+
+            app.pause_for(waker.clone());
+            app.apply_timed_pause_enabled(false);
+            app.pause_for(waker);
+            assert!(!app.paused);
+            assert!(app.pause_timer.is_none());
+            assert_eq!(app.session.setting(TIMED_PAUSE_ENABLED_SETTING).unwrap().as_deref(), Some("0"));
+            assert_eq!(app.session.setting(TIMED_PAUSE_MINUTES_SETTING).unwrap().as_deref(), Some("15"));
+
+            app.toggle_pause();
+            app.cancel_timed_pause();
+            assert!(app.paused);
+        });
     }
 
     #[test]

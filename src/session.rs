@@ -266,6 +266,22 @@ impl Session {
         }
     }
 
+    pub fn trim_expired(&self) -> Result<usize, String> {
+        match self.call(|reply| Command::TrimExpired { reply })? {
+            Reply::Done { affected } => Ok(affected),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
+    pub fn set_retention(&self, days: i64) -> Result<usize, String> {
+        match self.call(|reply| Command::SetRetention { days, reply })? {
+            Reply::Done { affected } => Ok(affected),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
     /// 按记录类型写回剪贴板，并登记抑制信息：序列号 + 内容哈希，双重兜底。
     pub fn write_back(&mut self, item: &HistoryItem) -> Result<u32, String> {
         let (sequence, signature) = match item.kind {

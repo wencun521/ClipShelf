@@ -4,7 +4,7 @@ use std::path::Path;
 
 use cpui::{Appearance, FileDialog, FileDialogOutcome, IconName, Key, KeyCode, Shortcut, Ui};
 
-use crate::app::{Action, CAPACITY_MAX, CAPACITY_MIN, HistoryApp, SettingsSection};
+use crate::app::{Action, CAPACITY_MAX, CAPACITY_MIN, HistoryApp, SettingsSection, TIMED_PAUSE_RANGE};
 use crate::infrastructure::database;
 
 impl HistoryApp {
@@ -41,6 +41,7 @@ impl HistoryApp {
             self.capture_shortcut(ui);
         } else if !ui.is_dialog_open("clear")
             && !ui.is_dialog_open("restore-backup")
+            && !ui.is_dialog_open("retention")
             && ui.take_key(Key::Escape)
         {
             // 确认弹层打开时，Esc 留给弹层关闭。
@@ -61,11 +62,20 @@ impl HistoryApp {
         let mut section = self.settings_section;
         let mut capacity = self.capacity;
         let capacity_status = self.capacity_status.clone();
+        let mut retention_days = self.retention_days;
+        let mut change_retention = false;
         let mut autostart = self.autostart;
         let autostart_status = self.autostart_status.clone();
         let mut appearance = self.appearance;
         let appearance_status = self.appearance_status.clone();
         let mut hide_on_blur = self.hide_on_blur;
+        let mut timed_pause_enabled = self.timed_pause_enabled;
+        let mut timed_pause_minutes = ui.local_mut(
+            "timed-pause-minutes", || self.timed_pause_minutes, |minutes| *minutes,
+        );
+        let mut change_timed_pause_enabled = false;
+        let mut save_timed_pause_minutes = false;
+        let mut cancel_timed_pause = false;
         let storage_path = self.storage_path.clone();
         let storage_locked = self.storage_locked;
         let storage_status = self.storage_status.clone();
@@ -94,6 +104,8 @@ impl HistoryApp {
                         ui.sidebar_label("设置");
                         ui.sidebar_item(&mut section, SettingsSection::Shortcut, "快捷键")
                             .icon(IconName::Keyboard);
+                        ui.sidebar_item(&mut section, SettingsSection::Recording, "记录")
+                            .icon(IconName::Clipboard);
                         ui.sidebar_item(&mut section, SettingsSection::ExcludedApps, "应用排除")
                             .icon(IconName::Pause);
                         ui.sidebar_item(&mut section, SettingsSection::Capacity, "容量")
@@ -184,6 +196,31 @@ impl HistoryApp {
                                 .muted()
                                 .text_sm();
                         }
+                        SettingsSection::Recording => {
+                            ui.text("记录").text_size(18).font_semibold();
+                            change_timed_pause_enabled = ui
+                                .switch(&mut timed_pause_enabled, "在托盘菜单启用定时暂停")
+                                .changed();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text("暂停时长");
+                                ui.row().w(94).children(|ui| {
+                                    ui.number_input(&mut timed_pause_minutes, TIMED_PAUSE_RANGE)
+                                        .aria_label("暂停分钟数");
+                                });
+                                ui.text("分钟").muted();
+                                ui.spacer();
+                                save_timed_pause_minutes = ui.button("保存").small().primary().clicked();
+                            });
+                            ui.text("时长适用于下一次定时暂停。关闭开关会取消正在进行的定时暂停并恢复记录。")
+                                .muted().text_sm();
+                            if self.timed_pause_active() {
+                                cancel_timed_pause = ui.button("取消定时暂停并恢复记录")
+                                    .small().outline().clicked();
+                            }
+                            if !self.timed_pause_status.is_empty() {
+                                ui.text(&self.timed_pause_status).text_sm().text_color(theme.accent);
+                            }
+                        }
                         SettingsSection::ExcludedApps => {
                             ui.row().w_fill().items_center().gap(8).children(|ui| {
                                 ui.text("应用排除").text_size(18).font_semibold();
@@ -254,6 +291,23 @@ impl HistoryApp {
                             ui.text("默认 1,000 条。保存后立即按新上限清理，操作不可撤销。")
                                 .muted()
                                 .text_sm();
+
+                            ui.separator();
+                            ui.text("保留期限").font_semibold();
+                            change_retention = ui
+                                .segmented(&mut retention_days)
+                                .aria_label("历史记录保留期限")
+                                .children(|group| {
+                                    for (days, label) in database::RETENTION_OPTIONS {
+                                        group.item(days, label);
+                                    }
+                                });
+                            ui.text("按最后复制时间清理，保留置顶和收藏。")
+                                .muted()
+                                .text_sm();
+                            if !self.retention_status.is_empty() {
+                                ui.text(&self.retention_status).text_sm().text_color(theme.accent);
+                            }
                         }
                         SettingsSection::Storage => {
                             ui.text("存储").text_size(18).font_semibold();
@@ -496,11 +550,51 @@ impl HistoryApp {
         if save_capacity {
             self.apply_capacity(capacity);
         }
+        let pending_retention = ui.local_mut("pending-retention", || None, |pending| {
+            if change_retention && retention_days != 0 {
+                *pending = Some(retention_days);
+            }
+            *pending
+        });
+        if change_retention {
+            if retention_days == 0 {
+                self.apply_retention(0);
+            } else {
+                ui.open_dialog("retention");
+            }
+        }
+        if let Some(days) = pending_retention {
+            let confirmed = ui
+                .alert_dialog("retention", "更改保留期限？")
+                .description(format_args!("保存后立即删除最后复制时间超过 {days} 天的历史记录。置顶和收藏将保留。"))
+                .confirm("保存并清理")
+                .cancel("取消")
+                .danger()
+                .confirmed();
+            if confirmed {
+                self.apply_retention(days);
+            }
+            if confirmed || ui.dialog_dismissed("retention") {
+                ui.local_mut("pending-retention", || None, |pending: &mut Option<i64>| *pending = None);
+            }
+        }
         if save_appearance {
             self.apply_appearance(appearance, ui);
         }
         if save_hide_on_blur {
             self.apply_hide_on_blur(hide_on_blur);
+        }
+        ui.local_mut("timed-pause-minutes", || self.timed_pause_minutes, |minutes| {
+            *minutes = timed_pause_minutes;
+        });
+        if save_timed_pause_minutes {
+            self.apply_timed_pause_minutes(timed_pause_minutes);
+        }
+        if change_timed_pause_enabled {
+            self.apply_timed_pause_enabled(timed_pause_enabled);
+        }
+        if cancel_timed_pause {
+            self.cancel_timed_pause();
         }
         if toggle_autostart {
             self.apply_autostart(autostart);

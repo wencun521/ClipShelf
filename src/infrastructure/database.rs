@@ -16,6 +16,9 @@ mod backup;
 pub use backup::PreparedRestore;
 
 pub const DEFAULT_CAPACITY: i64 = 1_000;
+pub const RETENTION_SETTING: &str = "retention_days";
+pub const RETENTION_OPTIONS: [(i64, &str); 4] =
+    [(0, "不限"), (7, "7 天"), (30, "30 天"), (90, "90 天")];
 const SCHEMA_VERSION: i64 = 6;
 
 /// 图片记录或文件预览需要的图片数据。
@@ -116,6 +119,13 @@ pub enum Command {
         reply: Sender<Reply>,
     },
     Trim {
+        reply: Sender<Reply>,
+    },
+    TrimExpired {
+        reply: Sender<Reply>,
+    },
+    SetRetention {
+        days: i64,
         reply: Sender<Reply>,
     },
     Count {
@@ -276,6 +286,16 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                     reply,
                     trim(db!()).map(|affected| Reply::Done { affected }),
                 );
+            }
+            Command::TrimExpired { reply } => {
+                respond(
+                    reply,
+                    trim_expired(db!()).map(|affected| Reply::Done { affected }),
+                );
+            }
+            Command::SetRetention { days, reply } => {
+                let conn = conn.as_mut().expect("数据库连接");
+                respond(reply, set_retention(conn, days).map(|affected| Reply::Done { affected }));
             }
             Command::Count { reply } => {
                 respond(reply, count(db!()).map(Reply::Count));
@@ -696,6 +716,7 @@ fn upsert(conn: &mut Connection, item: NewItem, source_exe: Option<&str>) -> Res
 
 /// 只清理最旧的非置顶、非收藏记录；置顶和收藏永不参与清理。
 fn trim(conn: &Connection) -> Result<usize, String> {
+    let expired = trim_expired(conn)?;
     let capacity: i64 = conn
         .query_row(
             "SELECT value FROM settings WHERE key = 'capacity'",
@@ -720,7 +741,35 @@ fn trim(conn: &Connection) -> Result<usize, String> {
             )",
         params![capacity],
     )
+    .map(|overflow| expired + overflow)
     .map_err(to_msg)
+}
+
+pub fn retention_days(value: Option<&str>) -> i64 {
+    value
+        .and_then(|text| text.parse().ok())
+        .filter(|days| RETENTION_OPTIONS.iter().any(|&(option, _)| option == *days))
+        .unwrap_or(0)
+}
+
+fn trim_expired(conn: &Connection) -> Result<usize, String> {
+    let days = retention_days(get_setting(conn, RETENTION_SETTING)?.as_deref());
+    if days == 0 {
+        return Ok(0);
+    }
+    conn.execute(
+        "DELETE FROM history_items WHERE is_pinned = 0 AND is_favorite = 0 AND last_copied_at < ?1",
+        params![now() - days * 86_400],
+    )
+    .map_err(to_msg)
+}
+
+fn set_retention(conn: &mut Connection, days: i64) -> Result<usize, String> {
+    let tx = conn.transaction().map_err(to_msg)?;
+    set_setting(&tx, RETENTION_SETTING, &days.to_string())?;
+    let affected = trim_expired(&tx)?;
+    tx.commit().map_err(to_msg)?;
+    Ok(affected)
 }
 
 fn list(conn: &Connection, offset: u32, limit: u32, scope: Scope) -> Result<Reply, String> {
@@ -1236,6 +1285,30 @@ mod tests {
         // 容量 2 只约束非置顶：置顶的 d 保留，非置顶保留最新的 e、c。
         assert_eq!(contents, vec!["d", "e", "c"]);
         assert!(items[0].is_pinned);
+    }
+
+    #[test]
+    fn retention_expires_only_unprotected_records_by_last_copy() {
+        let mut conn = memory_db();
+        for content in ["expired", "pinned", "favorite", "recently copied"] {
+            upsert(&mut conn, text(content)).unwrap();
+        }
+        let old = now() - 8 * 86_400;
+        conn.execute("UPDATE history_items SET created_at = ?1, last_copied_at = ?1", [old])
+            .unwrap();
+        conn.execute("UPDATE history_items SET is_pinned = 1 WHERE content = 'pinned'", [])
+            .unwrap();
+        conn.execute("UPDATE history_items SET is_favorite = 1 WHERE content = 'favorite'", [])
+            .unwrap();
+        assert_eq!(trim_expired(&conn).unwrap(), 0);
+
+        upsert(&mut conn, text("recently copied")).unwrap();
+        assert_eq!(set_retention(&mut conn, 7).unwrap(), 1);
+        let Reply::Items { items, .. } = list(&conn, 0, 10, Scope::All).unwrap() else {
+            panic!("unexpected reply");
+        };
+        let contents: Vec<_> = items.iter().map(|item| item.content.as_str()).collect();
+        assert_eq!(contents, ["pinned", "recently copied", "favorite"]);
     }
 
     #[test]
