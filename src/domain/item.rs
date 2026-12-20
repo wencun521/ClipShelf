@@ -59,7 +59,8 @@ impl HistoryItem {
                 .replace(['\n', '\r', '\t'], " "),
             ItemKind::Files => {
                 let names = self.file_names();
-                let mut joined: String = names.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+                let mut joined: String =
+                    names.iter().take(3).cloned().collect::<Vec<_>>().join("、");
                 if names.len() > 3 {
                     joined.push_str(&format!(" 等 {} 项", names.len()));
                 }

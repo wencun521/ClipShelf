@@ -99,7 +99,9 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Strin
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(|e| format!("PNG 编码失败：{e}"))?;
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("PNG 编码失败：{e}"))?;
         writer
             .write_image_data(rgba)
             .map_err(|e| format!("PNG 编码失败：{e}"))?;
@@ -113,10 +115,8 @@ fn thumbnail_rgba(rgba: &[u8], width: u32, height: u32, max: u32) -> (u32, u32, 
     if longest <= max {
         return (width, height, rgba.to_vec());
     }
-    let target_w = ((width as f64 * max as f64 / longest as f64).round() as u32)
-        .clamp(1, width);
-    let target_h = ((height as f64 * max as f64 / longest as f64).round() as u32)
-        .clamp(1, height);
+    let target_w = ((width as f64 * max as f64 / longest as f64).round() as u32).clamp(1, width);
+    let target_h = ((height as f64 * max as f64 / longest as f64).round() as u32).clamp(1, height);
     let mut out = vec![0u8; target_w as usize * target_h as usize * 4];
     for ty in 0..target_h {
         let y0 = (ty as u64 * height as u64 / target_h as u64) as u32;

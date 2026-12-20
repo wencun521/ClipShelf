@@ -106,8 +106,14 @@ fn run_with(path: &PathBuf) -> Result<(), String> {
 
     // 4. 文件列表：CF_HDROP → 文件记录，写回仍是文件列表。
     let paths = vec![
-        std::env::temp_dir().join("clipselftest-报告.docx").display().to_string(),
-        std::env::temp_dir().join("clipselftest-文件夹").display().to_string(),
+        std::env::temp_dir()
+            .join("clipselftest-报告.docx")
+            .display()
+            .to_string(),
+        std::env::temp_dir()
+            .join("clipselftest-文件夹")
+            .display()
+            .to_string(),
     ];
     clipboard::write_files(&paths)?;
     let (content, seq) = next_clipboard(&event_rx)?;
@@ -156,10 +162,7 @@ fn run_with(path: &PathBuf) -> Result<(), String> {
         (image.image_width, image.image_height) == (2, 2),
         "图片尺寸记录不正确",
     )?;
-    check(
-        image.thumbnail.is_some(),
-        "图片记录应保存缩略图",
-    )?;
+    check(image.thumbnail.is_some(), "图片记录应保存缩略图")?;
 
     // 写回需要原图，因此重新读取完整记录。
     let full_image = get_item(&session, image.id)?;
@@ -236,7 +239,10 @@ fn next_clipboard(rx: &Receiver<AppEvent>) -> Result<(ClipboardCapture, u32), St
     }
 }
 
-fn upserted(session: &mut Session, content: &ClipboardCapture) -> Result<(HistoryItem, bool), String> {
+fn upserted(
+    session: &mut Session,
+    content: &ClipboardCapture,
+) -> Result<(HistoryItem, bool), String> {
     match session.upsert(content, None)? {
         Reply::Upserted { item, is_new, .. } => Ok((item, is_new)),
         Reply::Error(err) => Err(err),

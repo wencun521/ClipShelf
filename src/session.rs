@@ -7,9 +7,7 @@ use std::sync::mpsc::{self, Sender};
 
 use chrono::Datelike;
 
-use crate::domain::service::{
-    FILES_DOMAIN, IMAGE_DOMAIN, bytes_hash, content_hash, files_content,
-};
+use crate::domain::service::{FILES_DOMAIN, IMAGE_DOMAIN, bytes_hash, content_hash, files_content};
 use crate::domain::{ClipboardCapture, HistoryItem, ItemKind};
 use crate::infrastructure::database::{
     Command, ImagePayload, NewItem, PreparedRestore, Reply, Scope, Stats,
@@ -216,7 +214,11 @@ impl Session {
     }
 
     pub fn set_app_excluded(&self, path: String, excluded: bool) -> Result<Vec<String>, String> {
-        match self.call(|reply| Command::SetAppExcluded { path, excluded, reply })? {
+        match self.call(|reply| Command::SetAppExcluded {
+            path,
+            excluded,
+            reply,
+        })? {
             Reply::ExcludedApps(apps) => Ok(apps),
             Reply::Error(err) => Err(err),
             _ => Err("意外的存储回复".into()),
@@ -397,14 +399,16 @@ impl Session {
             "pin" | "unpin" => {
                 let pinned = command == "pin";
                 match parse_id(rest.first().copied()) {
-                    Some(id) => match self.call(|reply| Command::SetPinned { id, pinned, reply })? {
-                        Reply::Done { affected: 0 } => println!("✗ 没有 #{id}"),
-                        Reply::Done { .. } => {
-                            println!("#{id} 已{}", if pinned { "置顶" } else { "取消置顶" })
+                    Some(id) => {
+                        match self.call(|reply| Command::SetPinned { id, pinned, reply })? {
+                            Reply::Done { affected: 0 } => println!("✗ 没有 #{id}"),
+                            Reply::Done { .. } => {
+                                println!("#{id} 已{}", if pinned { "置顶" } else { "取消置顶" })
+                            }
+                            Reply::Error(err) => println!("✗ {err}"),
+                            _ => {}
                         }
-                        Reply::Error(err) => println!("✗ {err}"),
-                        _ => {}
-                    },
+                    }
                     None => println!("用法：{command} <id>"),
                 }
             }

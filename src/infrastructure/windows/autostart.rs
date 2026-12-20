@@ -24,7 +24,13 @@ pub fn enabled() -> bool {
     let mut key = HKEY::default();
     // SAFETY: 只读查询，`key` 由系统写入，成功时在返回前关闭。
     let opened = unsafe {
-        RegOpenKeyExW(HKEY_CURRENT_USER, &key_name, None, KEY_QUERY_VALUE, &mut key)
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &key_name,
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
     };
     if opened.is_err() {
         return false;

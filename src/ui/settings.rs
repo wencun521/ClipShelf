@@ -4,7 +4,9 @@ use std::path::Path;
 
 use cpui::{Appearance, FileDialog, FileDialogOutcome, IconName, Key, KeyCode, Shortcut, Ui};
 
-use crate::app::{Action, CAPACITY_MAX, CAPACITY_MIN, HistoryApp, SettingsSection, TIMED_PAUSE_RANGE};
+use crate::app::{
+    Action, CAPACITY_MAX, CAPACITY_MIN, HistoryApp, SettingsSection, TIMED_PAUSE_RANGE,
+};
 use crate::infrastructure::database;
 
 impl HistoryApp {
@@ -71,7 +73,9 @@ impl HistoryApp {
         let mut hide_on_blur = self.hide_on_blur;
         let mut timed_pause_enabled = self.timed_pause_enabled;
         let mut timed_pause_minutes = ui.local_mut(
-            "timed-pause-minutes", || self.timed_pause_minutes, |minutes| *minutes,
+            "timed-pause-minutes",
+            || self.timed_pause_minutes,
+            |minutes| *minutes,
         );
         let mut change_timed_pause_enabled = false;
         let mut save_timed_pause_minutes = false;
@@ -550,12 +554,16 @@ impl HistoryApp {
         if save_capacity {
             self.apply_capacity(capacity);
         }
-        let pending_retention = ui.local_mut("pending-retention", || None, |pending| {
-            if change_retention && retention_days != 0 {
-                *pending = Some(retention_days);
-            }
-            *pending
-        });
+        let pending_retention = ui.local_mut(
+            "pending-retention",
+            || None,
+            |pending| {
+                if change_retention && retention_days != 0 {
+                    *pending = Some(retention_days);
+                }
+                *pending
+            },
+        );
         if change_retention {
             if retention_days == 0 {
                 self.apply_retention(0);
@@ -566,7 +574,9 @@ impl HistoryApp {
         if let Some(days) = pending_retention {
             let confirmed = ui
                 .alert_dialog("retention", "更改保留期限？")
-                .description(format_args!("保存后立即删除最后复制时间超过 {days} 天的历史记录。置顶和收藏将保留。"))
+                .description(format_args!(
+                    "保存后立即删除最后复制时间超过 {days} 天的历史记录。置顶和收藏将保留。"
+                ))
                 .confirm("保存并清理")
                 .cancel("取消")
                 .danger()
@@ -575,7 +585,11 @@ impl HistoryApp {
                 self.apply_retention(days);
             }
             if confirmed || ui.dialog_dismissed("retention") {
-                ui.local_mut("pending-retention", || None, |pending: &mut Option<i64>| *pending = None);
+                ui.local_mut(
+                    "pending-retention",
+                    || None,
+                    |pending: &mut Option<i64>| *pending = None,
+                );
             }
         }
         if save_appearance {
@@ -584,9 +598,13 @@ impl HistoryApp {
         if save_hide_on_blur {
             self.apply_hide_on_blur(hide_on_blur);
         }
-        ui.local_mut("timed-pause-minutes", || self.timed_pause_minutes, |minutes| {
-            *minutes = timed_pause_minutes;
-        });
+        ui.local_mut(
+            "timed-pause-minutes",
+            || self.timed_pause_minutes,
+            |minutes| {
+                *minutes = timed_pause_minutes;
+            },
+        );
         if save_timed_pause_minutes {
             self.apply_timed_pause_minutes(timed_pause_minutes);
         }

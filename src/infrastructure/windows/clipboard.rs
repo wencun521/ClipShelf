@@ -19,11 +19,11 @@ use windows::Win32::System::DataExchange::{
     GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -68,7 +68,8 @@ pub fn spawn(sender: EventSender) -> JoinHandle<()> {
 }
 
 unsafe fn run_message_loop() -> Result<(), String> {
-    let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+    let hinstance =
+        unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
 
     let window_class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
@@ -98,7 +99,8 @@ unsafe fn run_message_loop() -> Result<(), String> {
     }
     .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
-    unsafe { AddClipboardFormatListener(hwnd) }.map_err(|e| format!("AddClipboardFormatListener: {e}"))?;
+    unsafe { AddClipboardFormatListener(hwnd) }
+        .map_err(|e| format!("AddClipboardFormatListener: {e}"))?;
     notify(AppEvent::ListenerReady);
 
     let mut message = MSG::default();
@@ -198,8 +200,8 @@ unsafe fn read_open_clipboard() -> Result<String, String> {
 fn read_clipboard() -> Result<Option<AppEvent>, String> {
     let observed_at = Instant::now();
     let notification_seq = unsafe { GetClipboardSequenceNumber() };
-    let foreground_pid = window_pid(unsafe { GetForegroundWindow() })
-        .filter(|pid| *pid != std::process::id());
+    let foreground_pid =
+        window_pid(unsafe { GetForegroundWindow() }).filter(|pid| *pid != std::process::id());
     for attempt in 0..MAX_OPEN_ATTEMPTS {
         if attempt > 0 {
             thread::sleep(RETRY_DELAY);
@@ -219,8 +221,8 @@ fn read_clipboard() -> Result<Option<AppEvent>, String> {
                 continue;
             }
             let owner_pid = GetClipboardOwner().ok().and_then(window_pid);
-            let foreground_matches = notification_seq != 0
-                && GetClipboardSequenceNumber() == notification_seq;
+            let foreground_matches =
+                notification_seq != 0 && GetClipboardSequenceNumber() == notification_seq;
             let result = read_open_content();
             let seq = GetClipboardSequenceNumber();
             let _ = CloseClipboard();
@@ -310,8 +312,8 @@ unsafe fn read_image() -> Result<Vec<u8>, String> {
             return Ok(bytes);
         }
     }
-    let handle = unsafe { GetClipboardData(CF_DIB.0 as u32) }
-        .map_err(|e| format!("没有图片数据：{e}"))?;
+    let handle =
+        unsafe { GetClipboardData(CF_DIB.0 as u32) }.map_err(|e| format!("没有图片数据：{e}"))?;
     let bytes = unsafe { read_global_bytes(handle) }?;
     let (width, height, rgba) = dib_to_rgba(&bytes)?;
     encode_png(&rgba, width, height).map_err(|e| format!("图片转 PNG 失败：{e}"))
@@ -392,11 +394,7 @@ fn parse_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
             }
         }
     }
-    if paths.is_empty() {
-        None
-    } else {
-        Some(paths)
-    }
+    if paths.is_empty() { None } else { Some(paths) }
 }
 
 /// UTF-16 编码的 ASCII 字符高位字节为 0。前 8 对字节高位全 0 且低位有非 0
@@ -451,7 +449,11 @@ fn dib_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let bottom_up = height > 0;
 
     let palette_len = if bit_count <= 8 {
-        let entries = if colors_used == 0 { 256 } else { colors_used.min(256) };
+        let entries = if colors_used == 0 {
+            256
+        } else {
+            colors_used.min(256)
+        };
         entries * 4
     } else {
         0
@@ -473,7 +475,11 @@ fn dib_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     for y in 0..height as usize {
-        let source_y = if bottom_up { height as usize - 1 - y } else { y };
+        let source_y = if bottom_up {
+            height as usize - 1 - y
+        } else {
+            y
+        };
         let row = pixels_offset + source_y * stride;
         for x in 0..width as usize {
             let target = (y * width as usize + x) * 4;
@@ -507,7 +513,10 @@ fn dib_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
     // 很多程序写 32 位 BI_RGB 时不填 alpha，全 0 时按不透明处理。
     if bit_count == 32 && rgba.iter().skip(3).step_by(4).all(|alpha| *alpha == 0) {
-        rgba.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 255);
+        rgba.iter_mut()
+            .skip(3)
+            .step_by(4)
+            .for_each(|alpha| *alpha = 255);
     }
     Ok((width, height, rgba))
 }
@@ -556,10 +565,7 @@ pub fn write_files(paths: &[String]) -> Result<u32, String> {
     }
     let drop = build_hdrop(paths);
     let text = utf16_bytes(&files_content(paths));
-    write_formats(&[
-        (CF_HDROP.0 as u32, drop),
-        (CF_UNICODETEXT.0 as u32, text),
-    ])
+    write_formats(&[(CF_HDROP.0 as u32, drop), (CF_UNICODETEXT.0 as u32, text)])
 }
 
 /// 把 PNG 图片写回剪贴板：同时提供 `CF_DIB` 和 `PNG`，兼容位图与图片应用。
@@ -692,7 +698,10 @@ mod tests {
 
     #[test]
     fn hdrop_round_trip() {
-        let paths = vec![r"F:\备份\新建文件夹".to_string(), r"D:\报告.docx".to_string()];
+        let paths = vec![
+            r"F:\备份\新建文件夹".to_string(),
+            r"D:\报告.docx".to_string(),
+        ];
         let bytes = build_hdrop(&paths);
         assert_eq!(parse_hdrop(&bytes), Some(paths));
     }

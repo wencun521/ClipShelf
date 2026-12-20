@@ -18,7 +18,7 @@ use std::thread;
 use cpui::{Options, Shortcut};
 use cpui_desktop::{Acquired, GlobalShortcuts, SingleInstance};
 
-use app::{ALWAYS_ON_TOP_SETTING, APPEARANCE_SETTING, APP_ID, DEFAULT_SHORTCUT, HistoryApp, Setup};
+use app::{ALWAYS_ON_TOP_SETTING, APP_ID, APPEARANCE_SETTING, DEFAULT_SHORTCUT, HistoryApp, Setup};
 use event::AppEvent;
 use infrastructure::database::{self, Reply};
 use session::{Session, print_item};
@@ -48,7 +48,7 @@ fn main() {
     if let Err(err) = result {
         eprintln!("错误：{err}");
         if !console {
-            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
             use windows::core::{HSTRING, w};
             let message = HSTRING::from(err.to_string());
             unsafe {

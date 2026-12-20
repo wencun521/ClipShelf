@@ -4,10 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use cpui::{
-    App, AppControl, Appearance, Bitmap, FileDialog, FileDialogOutcome, IconName, Options, Shortcut,
-    Ui, Waker, Window,
-};
+use cpui::{App, AppControl, Appearance, Bitmap, IconName, Options, Shortcut, Ui, Waker, Window};
 use cpui_desktop::{
     Error as ShortcutError, Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray,
     TrayEvent,
@@ -21,6 +18,8 @@ use crate::infrastructure::windows::clipboard;
 use crate::infrastructure::windows::paste::{PendingPaste, Target};
 use crate::infrastructure::windows::{preview, shell_icon};
 use crate::session::{Session, fmt_absolute_time};
+
+mod record_actions;
 
 pub const APP_ID: &str = "com.local.clipboard-history";
 
@@ -337,10 +336,19 @@ impl HistoryApp {
                 .flatten()
                 .as_deref(),
         );
-        let timed_pause_enabled = setup.session.setting(TIMED_PAUSE_ENABLED_SETTING)
-            .ok().flatten().as_deref() != Some("0");
-        let timed_pause_minutes = setup.session.setting(TIMED_PAUSE_MINUTES_SETTING)
-            .ok().flatten().and_then(|value| value.parse().ok())
+        let timed_pause_enabled = setup
+            .session
+            .setting(TIMED_PAUSE_ENABLED_SETTING)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some("0");
+        let timed_pause_minutes = setup
+            .session
+            .setting(TIMED_PAUSE_MINUTES_SETTING)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse().ok())
             .filter(|minutes| TIMED_PAUSE_RANGE.contains(minutes))
             .unwrap_or(DEFAULT_TIMED_PAUSE_MINUTES);
         Self {
@@ -418,8 +426,7 @@ impl HistoryApp {
         let reply = if self.query.trim().is_empty() {
             self.session.list(0, PAGE_SIZE, scope)
         } else {
-            self.session
-                .search(self.query.trim(), 0, PAGE_SIZE, scope)
+            self.session.search(self.query.trim(), 0, PAGE_SIZE, scope)
         };
         match reply {
             Ok((items, total)) => {
@@ -454,8 +461,7 @@ impl HistoryApp {
         };
         match reply {
             Ok((items, total)) => {
-                self.rows
-                    .extend(items.iter().map(RowView::from_item));
+                self.rows.extend(items.iter().map(RowView::from_item));
                 self.items.extend(items);
                 self.total = total;
             }
@@ -509,248 +515,6 @@ impl HistoryApp {
         true
     }
 
-    /// 从存储取回带原图的完整记录；列表快照只有缩略图。
-    fn load_full_item(&mut self, id: i64) -> Option<HistoryItem> {
-        match self.session.get(id) {
-            Ok(Some(item)) => Some(item),
-            Ok(None) => {
-                self.status = "记录已失效".into();
-                None
-            }
-            Err(err) => {
-                self.status = format!("读取失败：{err}");
-                None
-            }
-        }
-    }
-
-    /// 写回后向原窗口发送一次粘贴；固定窗口时保留面板方便连续取用。
-    fn start_paste(&mut self, sequence: u32, expected: Option<String>, ui: &mut Ui<'_>) {
-        let keep_open = self.always_on_top;
-        let pending = self
-            .paste_target
-            .ok_or("未找到原输入窗口")
-            .and_then(|target| target.begin(sequence, expected, ui.waker()));
-        match pending {
-            Ok(request) => {
-                self.pending_paste = Some(request);
-                self.paste_keeps_open = keep_open;
-                self.dismiss_detail();
-                if !keep_open {
-                    ui.hide_window();
-                }
-            }
-            Err(reason) => self.status = reason.into(),
-        }
-    }
-
-    /// 处理图片「另存为」对话框的选择结果；取消或失败只更新状态栏。
-    fn finish_image_save(&mut self, ui: &mut Ui<'_>) {
-        if self.pending_image_save.is_none() {
-            return;
-        }
-        let chosen = match ui.file_dialog_outcome("save-image") {
-            Some(FileDialogOutcome::Chosen(paths)) => paths.first().cloned(),
-            Some(FileDialogOutcome::Cancelled) => {
-                self.pending_image_save = None;
-                self.status = "已取消保存".into();
-                return;
-            }
-            Some(FileDialogOutcome::Unavailable) => {
-                self.pending_image_save = None;
-                self.status = "系统不支持保存对话框".into();
-                return;
-            }
-            Some(_) => return,
-            None => return,
-        };
-        let Some(path) = chosen else {
-            return;
-        };
-        let Some(id) = self.pending_image_save.take() else {
-            return;
-        };
-        let Some(item) = self.load_full_item(id) else {
-            return;
-        };
-        let Some(png) = item.image.as_deref() else {
-            self.status = "图片数据缺失，请重新复制".into();
-            return;
-        };
-        self.status = match std::fs::write(&path, png) {
-            Ok(()) => format!("已保存图片到 {}", path.display()),
-            Err(err) => format!("保存失败：{err}"),
-        };
-    }
-
-    pub(crate) fn perform(&mut self, action: Action, ui: &mut Ui<'_>) {
-        match action {
-            Action::Copy(id) => {
-                let Some(item) = self.load_full_item(id) else {
-                    return;
-                };
-                match self.session.write_back(&item) {
-                    Ok(_) => {
-                        self.paste_keeps_open = false;
-                        self.status = "已复制到剪贴板".into();
-                        self.dismiss_detail();
-                        ui.hide_window();
-                    }
-                    Err(err) => self.status = format!("写回失败：{err}"),
-                }
-            }
-            Action::Paste(id) => {
-                let Some(item) = self.load_full_item(id) else {
-                    return;
-                };
-                let sequence = match self.session.write_back(&item) {
-                    Ok(sequence) => sequence,
-                    Err(err) => {
-                        self.status = format!("写回失败：{err}");
-                        return;
-                    }
-                };
-                // 图片没有可复核的文本；文本和文件路径用正文复核。
-                let expected = match item.kind {
-                    ItemKind::Image => None,
-                    _ => Some(item.content.clone()),
-                };
-                self.start_paste(sequence, expected, ui);
-            }
-            Action::PasteAsPath(id) => {
-                let Some(item) = self.load_full_item(id) else {
-                    return;
-                };
-                if item.kind != ItemKind::Files {
-                    self.status = "只有文件记录可以粘贴为路径".into();
-                    return;
-                }
-                let sequence = match self.session.write_text_back(&item.content) {
-                    Ok(sequence) => sequence,
-                    Err(err) => {
-                        self.status = format!("写回失败：{err}");
-                        return;
-                    }
-                };
-                self.start_paste(sequence, Some(item.content.clone()), ui);
-            }
-            Action::CopyPath(id) => {
-                let Some(item) = self.load_full_item(id) else {
-                    return;
-                };
-                if item.kind != ItemKind::Files {
-                    self.status = "只有文件记录可以复制路径".into();
-                    return;
-                }
-                match self.session.write_text_back(&item.content) {
-                    Ok(_) => {
-                        self.paste_keeps_open = false;
-                        self.status = if item.file_count() > 1 {
-                            format!("已复制 {} 条路径", item.file_count())
-                        } else {
-                            "已复制路径".into()
-                        };
-                        self.dismiss_detail();
-                        ui.hide_window();
-                    }
-                    Err(err) => self.status = format!("写回失败：{err}"),
-                }
-            }
-            Action::Preview(id) => {
-                let Some(item) = self.load_full_item(id) else {
-                    return;
-                };
-                self.status = match self.previews.open(&item) {
-                    Ok(()) => "已请求系统打开图片".into(),
-                    Err(err) => format!("预览失败：{err}"),
-                };
-            }
-            Action::SaveImage(id) => {
-                let Some(item) = self.load_full_item(id) else {
-                    return;
-                };
-                if item.kind != ItemKind::Image {
-                    self.status = "只有图片记录可以另存为".into();
-                    return;
-                }
-                self.pending_image_save = Some(id);
-                let dialog = FileDialog::save_file()
-                    .title("保存图片")
-                    .file_name(image_file_name(&item))
-                    .filter("PNG 图片", &["png"]);
-                ui.show_file_dialog("save-image", dialog);
-                self.status = "选择图片保存位置".into();
-            }
-            Action::RevealFiles(id) => {
-                let Some(item) = self.load_full_item(id) else {
-                    return;
-                };
-                let paths: Vec<String> = item.file_paths().iter().map(|p| p.to_string()).collect();
-                self.status = match reveal_in_explorer(&paths) {
-                    Ok(()) => "已在资源管理器中打开".into(),
-                    Err(err) => err,
-                };
-            }
-            Action::Pin(id, pinned) => {
-                match self.session.set_pinned(id, pinned) {
-                    Ok(_) => {
-                        self.status = if pinned { "已置顶" } else { "已取消置顶" }.to_string();
-                        self.detail_open = false;
-                        self.refresh();
-                    }
-                    Err(err) => self.status = err,
-                }
-            }
-            Action::Favorite(id, favorite) => {
-                match self.session.set_favorite(id, favorite) {
-                    Ok(_) => {
-                        self.status = if favorite {
-                            "已收藏"
-                        } else {
-                            "已取消收藏"
-                        }
-                        .to_string();
-                        self.detail_open = false;
-                        self.refresh();
-                    }
-                    Err(err) => self.status = err,
-                }
-            }
-            Action::ExcludeSource(id) => {
-                let path = self
-                    .detail_item
-                    .as_ref()
-                    .filter(|item| item.id == id)
-                    .or_else(|| self.items.iter().find(|item| item.id == id))
-                    .and_then(|item| item.source_exe.clone());
-                if let Some(path) = path {
-                    self.set_app_excluded(path, true);
-                    self.status.clone_from(&self.excluded_apps_status);
-                }
-            }
-            Action::Delete(id) => match self.session.delete(id) {
-                Ok(affected) => {
-                    self.status = if affected > 0 {
-                        "已删除".to_string()
-                    } else {
-                        "记录不存在".to_string()
-                    };
-                    self.detail_open = false;
-                    self.refresh();
-                }
-                Err(err) => self.status = err,
-            },
-            Action::Clear => match self.session.clear(false) {
-                Ok(affected) => {
-                    self.status = format!("已清空 {affected} 条非置顶记录");
-                    self.detail_open = false;
-                    self.refresh();
-                }
-                Err(err) => self.status = err,
-            },
-        }
-    }
-
     pub(crate) fn toggle_pause(&mut self) {
         if self.paused {
             self.resume_recording(Instant::now());
@@ -798,7 +562,10 @@ impl HistoryApp {
 
     pub(crate) fn apply_timed_pause_minutes(&mut self, minutes: i64) {
         let minutes = minutes.clamp(*TIMED_PAUSE_RANGE.start(), *TIMED_PAUSE_RANGE.end());
-        self.timed_pause_status = match self.session.set_setting(TIMED_PAUSE_MINUTES_SETTING, &minutes.to_string()) {
+        self.timed_pause_status = match self
+            .session
+            .set_setting(TIMED_PAUSE_MINUTES_SETTING, &minutes.to_string())
+        {
             Ok(()) => {
                 self.timed_pause_minutes = minutes;
                 format!("已保存，下次定时暂停 {minutes} 分钟")
@@ -1012,8 +779,10 @@ impl HistoryApp {
                 self.persist_shortcut();
             }
             Err(err) => {
-                self.shortcut_status =
-                    format!("{}，请换一个组合键。", describe_shortcut_error(shortcut, &err));
+                self.shortcut_status = format!(
+                    "{}，请换一个组合键。",
+                    describe_shortcut_error(shortcut, &err)
+                );
             }
         }
     }
@@ -1074,14 +843,18 @@ impl HistoryApp {
     pub(crate) fn apply_capacity(&mut self, capacity: i64) {
         let capacity = capacity.clamp(CAPACITY_MIN, CAPACITY_MAX);
         self.capacity = capacity;
-        if let Err(err) = self.session.set_setting(CAPACITY_SETTING, &capacity.to_string()) {
+        if let Err(err) = self
+            .session
+            .set_setting(CAPACITY_SETTING, &capacity.to_string())
+        {
             self.capacity_status = format!("保存失败：{err}");
             return;
         }
         match self.session.trim() {
             Ok(0) => self.capacity_status = format!("已保存：最多保留 {capacity} 条"),
             Ok(evicted) => {
-                self.capacity_status = format!("已保存：最多保留 {capacity} 条，清理 {evicted} 条旧记录");
+                self.capacity_status =
+                    format!("已保存：最多保留 {capacity} 条，清理 {evicted} 条旧记录");
                 self.refresh();
             }
             Err(err) => self.capacity_status = format!("已保存，但清理失败：{err}"),
@@ -1268,7 +1041,10 @@ impl App for HistoryApp {
         let now = Instant::now();
         self.expire_pause(now);
         if self.retention_days != 0
-            && self.retention_timer.as_ref().is_none_or(|timer| now >= timer.at)
+            && self
+                .retention_timer
+                .as_ref()
+                .is_none_or(|timer| now >= timer.at)
         {
             match self.session.trim_expired() {
                 Ok(affected) => self.dirty |= affected != 0,
@@ -1375,9 +1151,10 @@ impl App for HistoryApp {
 
         // 固定窗口的双击粘贴不隐藏面板：按「已隐藏」计时，只等 50ms 让前台切换完成。
         let visible = app.is_window_visible(Window::MAIN) && !self.paste_keeps_open;
-        if self.pending_paste.as_mut().is_some_and(|request| {
-            request.due(visible, app.waker())
-        })
+        if self
+            .pending_paste
+            .as_mut()
+            .is_some_and(|request| request.due(visible, app.waker()))
             && let Some(request) = self.pending_paste.take()
         {
             self.paste_keeps_open = false;
@@ -1458,7 +1235,13 @@ fn tray_menu_position(cursor_x: i32, cursor_y: i32, menu_height: f32) -> (f32, f
     let mut work = None;
     // SAFETY: `POINT` is a value, and the flags name the nearest monitor.
     let monitor = unsafe {
-        MonitorFromPoint(POINT { x: cursor_x, y: cursor_y }, MONITOR_DEFAULTTONEAREST)
+        MonitorFromPoint(
+            POINT {
+                x: cursor_x,
+                y: cursor_y,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        )
     };
     if !monitor.is_invalid() {
         let mut info = MONITORINFO {
@@ -1493,384 +1276,5 @@ fn tray_menu_position(cursor_x: i32, cursor_y: i32, menu_height: f32) -> (f32, f
     (x / scale, y / scale)
 }
 
-/// 另存为对话框里的默认文件名，带尺寸便于区分。
-fn image_file_name(item: &HistoryItem) -> String {
-    format!(
-        "clipboard-{}-{}x{}.png",
-        item.id, item.image_width, item.image_height
-    )
-}
-
-/// 在资源管理器中定位单个文件，或打开多个文件所在文件夹。
-fn reveal_in_explorer(paths: &[String]) -> Result<(), String> {
-    let Some(first) = paths.first() else {
-        return Err("没有可打开的文件".into());
-    };
-    let path = Path::new(first);
-    let mut command = std::process::Command::new("explorer");
-    if paths.len() == 1 && path.exists() {
-        command.arg("/select,").arg(path);
-    } else {
-        let folder = if path.is_dir() {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        };
-        command.arg(folder);
-    }
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("无法打开资源管理器：{err}"))
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn appearance_setting_round_trip() {
-        for appearance in [Appearance::System, Appearance::Light, Appearance::Dark] {
-            assert_eq!(
-                appearance_from_setting(Some(appearance_setting_value(appearance))),
-                appearance
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_appearance_follows_system() {
-        assert_eq!(appearance_from_setting(None), Appearance::System);
-        assert_eq!(appearance_from_setting(Some("sepia")), Appearance::System);
-    }
-
-    #[test]
-    fn always_on_top_setting_parses() {
-        assert!(always_on_top_from_setting(Some("1")));
-        assert!(!always_on_top_from_setting(Some("0")));
-        assert!(!always_on_top_from_setting(None));
-    }
-
-    fn with_test_app(id: &str, test: impl FnOnce(&mut HistoryApp)) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("history.db");
-        let connection = database::open(&path).unwrap();
-        let (commands, receiver) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || database::run(connection, path, receiver));
-        let (_, events) = std::sync::mpsc::channel();
-        let cpui_desktop::Acquired::Held(instance) = SingleInstance::acquire(id).unwrap() else {
-            panic!("test instance should be available");
-        };
-        let mut app = HistoryApp::new(Setup {
-            session: Session::new(commands),
-            events,
-            instance,
-            shortcuts: GlobalShortcuts::new(id).unwrap(),
-            shortcut: Shortcut::parse(DEFAULT_SHORTCUT).unwrap(),
-            shortcut_error: None,
-            appearance: Appearance::System,
-            always_on_top: false,
-        });
-        test(&mut app);
-        drop(app);
-        worker.join().unwrap();
-    }
-
-    #[test]
-    fn main_window_hides_on_focus_loss_only_when_enabled() {
-        with_test_app("com.local.clipboard-history-focus-test", check_hide_on_blur);
-    }
-
-    fn check_hide_on_blur(app: &mut HistoryApp) {
-        let mut context = cpui::Context::new(cpui::Theme::light());
-        let mut target = cpui::Offscreen::new(440.0, 640.0, 1.0).unwrap();
-        let mut hides = |app: &mut HistoryApp, focused| {
-            context.set_window_focused(focused);
-            context.frame(&mut target, app).hide_window
-        };
-
-        assert!(!hides(app, true));
-        assert!(!hides(app, false));
-        app.apply_hide_on_blur(true);
-        assert_eq!(
-            app.session.setting(HIDE_ON_BLUR_SETTING).unwrap().as_deref(),
-            Some("1")
-        );
-        assert!(!hides(app, false));
-        assert!(!hides(app, true));
-        assert!(hides(app, false));
-        assert!(!hides(app, false));
-
-        assert!(!hides(app, true));
-        app.pending_image_save = Some(1);
-        assert!(!hides(app, false));
-        app.pending_image_save = None;
-        assert!(!hides(app, true));
-        assert!(hides(app, false));
-
-        app.apply_hide_on_blur(false);
-        assert!(!hides(app, true));
-        assert!(!hides(app, false));
-    }
-
-    #[test]
-    fn reopening_history_returns_keyboard_focus_to_search() {
-        with_test_app("com.local.clipboard-history-search-test", |app| {
-            app.acknowledge_privacy();
-            let mut context = cpui::Context::new(cpui::Theme::light());
-            let mut target = cpui::Offscreen::new(440.0, 640.0, 1.0).unwrap();
-            assert!(context.frame(&mut target, app).ime);
-            context.input.push_key(cpui::Key::Tab);
-            assert!(!context.frame(&mut target, app).ime);
-
-            cpui::doctest::update(|control| app.show_window(control));
-            assert!(context.frame(&mut target, app).ime);
-            context.input.text.push_str("剪贴板");
-            context.frame(&mut target, app);
-            assert_eq!(app.query, "剪贴板");
-        });
-    }
-
-    #[test]
-    fn ordinary_text_notes_can_be_edited_from_the_menu_and_detail() {
-        with_test_app("com.local.clipboard-history-note-test", |app| {
-            use crate::domain::ClipboardCapture;
-
-            app.acknowledge_privacy();
-            app.session
-                .upsert(&ClipboardCapture::Text("原始正文".into()), None)
-                .unwrap();
-            app.refresh();
-
-            let mut theme = cpui::Theme::light();
-            theme.motion = 0.0;
-            let mut context = cpui::Context::new(theme);
-            let mut target = cpui::Offscreen::new(345.0, 440.0, 1.0).unwrap();
-            context.input.pointer = Some((135.0, 160.0));
-            context.frame(&mut target, app);
-            context.input.secondary = true;
-            context.frame(&mut target, app);
-            context.frame(&mut target, app);
-            click_history_control(&mut context, &mut target, app, "添加备注");
-            assert!(context.frame(&mut target, app).ime);
-            context.input.text.push_str("地址");
-            context.frame(&mut target, app);
-            context.input.push_key(cpui::Key::Enter);
-            context.frame(&mut target, app);
-            assert!(app.note_editor.is_none());
-            assert_eq!(app.rows[0].phrase_name.as_deref(), Some("地址"));
-
-            context.input.command = true;
-            context.input.push_key(cpui::Key::Enter);
-            context.frame(&mut target, app);
-            context.input.command = false;
-            context.frame(&mut target, app);
-            assert!(app.detail_open);
-            click_history_control(&mut context, &mut target, app, "编辑备注");
-            assert!(context.frame(&mut target, app).ime);
-            context.input.push_key(cpui::Key::Escape);
-            context.frame(&mut target, app);
-            assert!(app.note_editor.is_none());
-            assert!(app.detail_open);
-
-            click_history_control(&mut context, &mut target, app, "编辑备注");
-            assert!(context.frame(&mut target, app).ime);
-            assert_eq!(app.note_editor.as_ref().unwrap().draft, "地址");
-            context.input.push_key(cpui::Key::Home);
-            context.frame(&mut target, app);
-            context.input.text.push_str("收货");
-            context.frame(&mut target, app);
-            context.input.push_key(cpui::Key::Enter);
-            context.frame(&mut target, app);
-            assert!(app.note_editor.is_none());
-            assert!(app.detail_open);
-            assert_eq!(
-                app.detail_item.as_ref().unwrap().phrase_name.as_deref(),
-                Some("收货地址")
-            );
-            context.input.push_key(cpui::Key::Escape);
-            context.frame(&mut target, app);
-            assert!(!app.detail_open);
-
-            cpui::doctest::update(|control| app.show_window(control));
-            assert!(context.frame(&mut target, app).ime);
-            context.input.text.push_str("收货");
-            context.frame(&mut target, app);
-            assert_eq!(app.total, 1);
-            assert_eq!(app.items[0].content, "原始正文");
-        });
-    }
-
-    #[test]
-    fn image_and_file_details_support_notes_and_actions_at_minimum_width() {
-        with_test_app("com.local.clipboard-history-detail-test", |app| {
-            use crate::domain::ClipboardCapture;
-
-            app.acknowledge_privacy();
-            app.session
-                .upsert(
-                    &ClipboardCapture::Image(
-                        include_bytes!("../docs/brand/assets/export/icon-128.png").to_vec(),
-                    ),
-                    None,
-                )
-                .unwrap();
-            app.session
-                .upsert(
-                    &ClipboardCapture::Files(vec![r"C:\示例\项目清单.txt".into()]),
-                    None,
-                )
-                .unwrap();
-
-            let mut theme = cpui::Theme::light();
-            theme.motion = 0.0;
-            for (filter, labels, note) in [
-                (Filter::Images, ["复制图片", "另存为…"], "参考截图"),
-                (Filter::Files, ["复制路径", "打开位置"], "交付资料"),
-            ] {
-                app.filter = filter;
-                app.refresh();
-                let mut context = cpui::Context::new(theme);
-                let mut target = cpui::Offscreen::new(345.0, 440.0, 1.0).unwrap();
-                context.frame(&mut target, app);
-                context.input.command = true;
-                context.input.push_key(cpui::Key::Enter);
-                context.frame(&mut target, app);
-                context.input.command = false;
-                context.frame(&mut target, app);
-                assert!(app.detail_open);
-                click_history_control(&mut context, &mut target, app, "添加备注");
-                assert!(context.frame(&mut target, app).ime);
-                context.input.text.push_str(note);
-                context.frame(&mut target, app);
-                context.input.push_key(cpui::Key::Enter);
-                context.frame(&mut target, app);
-                assert!(app.note_editor.is_none());
-                assert_eq!(app.rows[0].phrase_name.as_deref(), Some(note));
-                let (items, total) = app.session.search(note, 0, 10, filter.scope()).unwrap();
-                assert_eq!(total, 1);
-                assert_eq!(items[0].id, app.rows[0].id);
-                for label in labels {
-                    let bounds = context
-                        .accessibility()
-                        .nodes
-                        .iter()
-                        .find(|(_, node)| node.label() == Some(label))
-                        .and_then(|(_, node)| node.bounds())
-                        .unwrap_or_else(|| panic!("missing control: {label}"));
-                    assert!(bounds.x0 >= 0.0 && bounds.x1 <= 345.0, "{label}: {bounds:?}");
-                }
-                if filter == Filter::Images {
-                    let output = click_history_control(&mut context, &mut target, app, "另存为…");
-                    let (request, _) = output.file_dialog.expect("image save dialog");
-                    context.input.file_dialog = Some((request, Vec::new()));
-                    context.frame(&mut target, app);
-                    assert!(app.detail_open);
-                    assert!(app.pending_image_save.is_none());
-                }
-                click_history_control(&mut context, &mut target, app, "关闭");
-                assert!(!app.detail_open);
-            }
-        });
-    }
-
-    fn click_history_control(
-        context: &mut cpui::Context,
-        target: &mut cpui::Offscreen,
-        app: &mut HistoryApp,
-        label: &str,
-    ) -> cpui::FrameOutput {
-        let bounds = context
-            .accessibility()
-            .nodes
-            .iter()
-            .find(|(_, node)| node.label() == Some(label))
-            .and_then(|(_, node)| node.bounds())
-            .unwrap_or_else(|| panic!("missing control: {label}"));
-        context.input.pointer = Some((
-            ((bounds.x0 + bounds.x1) / 2.0) as f32,
-            ((bounds.y0 + bounds.y1) / 2.0) as f32,
-        ));
-        context.input.pressed = true;
-        context.frame(target, app);
-        context.input.released = true;
-        context.frame(target, app)
-    }
-
-    #[test]
-    fn timed_pause_can_be_extended_or_resumed_early() {
-        with_test_app("com.local.clipboard-history-pause-test", |app| {
-            let waker = Waker::new(|| {});
-            app.apply_timed_pause_minutes(5);
-            app.pause_for(waker.clone());
-            let first_deadline = app.pause_timer.as_ref().unwrap().at;
-            app.apply_timed_pause_minutes(15);
-            assert_eq!(app.pause_timer.as_ref().unwrap().at, first_deadline);
-            app.pause_for(waker.clone());
-            let deadline = app.pause_timer.as_ref().unwrap().at;
-
-            app.expire_pause(first_deadline);
-            assert!(app.paused);
-            app.expire_pause(deadline);
-            assert!(!app.paused);
-            assert_eq!(app.resumed_at, Some(deadline));
-
-            app.pause_for(waker.clone());
-            app.cancel_timed_pause();
-            assert!(!app.paused);
-            assert!(app.pause_timer.is_none());
-
-            app.pause_for(waker.clone());
-            app.apply_timed_pause_enabled(false);
-            app.pause_for(waker);
-            assert!(!app.paused);
-            assert!(app.pause_timer.is_none());
-            assert_eq!(app.session.setting(TIMED_PAUSE_ENABLED_SETTING).unwrap().as_deref(), Some("0"));
-            assert_eq!(app.session.setting(TIMED_PAUSE_MINUTES_SETTING).unwrap().as_deref(), Some("15"));
-
-            app.toggle_pause();
-            app.cancel_timed_pause();
-            assert!(app.paused);
-        });
-    }
-
-    #[test]
-    fn file_rows_show_the_type_and_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("empty.txt");
-        std::fs::write(&file, []).unwrap();
-        let folder = sample_item(ItemKind::Files, dir.path().to_str().unwrap());
-        let file = sample_item(ItemKind::Files, file.to_str().unwrap());
-        assert_eq!(RowView::from_item(&folder).type_label, "文件夹");
-        let row = RowView::from_item(&file);
-        assert_eq!(row.type_label, "文件");
-        assert_eq!(row.preview, "empty.txt");
-    }
-
-    fn sample_item(kind: ItemKind, content: &str) -> HistoryItem {
-        HistoryItem {
-            id: 1,
-            kind,
-            content: content.into(),
-            phrase_name: None,
-            source_exe: None,
-            image_width: 1600,
-            image_height: 900,
-            thumbnail: None,
-            image: None,
-            created_at: 0,
-            last_copied_at: 0,
-            copy_count: 1,
-            is_pinned: false,
-            is_favorite: false,
-        }
-    }
-
-    #[test]
-    fn image_rows_without_a_thumbnail_show_a_placeholder() {
-        let row = RowView::from_item(&sample_item(ItemKind::Image, "图片 1600 × 900"));
-        assert_eq!(row.type_label, "图片");
-        assert_eq!(row.preview, "缩略图不可用");
-        assert!(!row.time.is_empty());
-    }
-}
+mod tests;

@@ -47,15 +47,24 @@ impl HistoryApp {
                     action = Some(Action::Open);
                 }
                 if ui
-                    .menu_item(if self.paused { "恢复记录" } else { "暂停记录" })
-                    .icon(if self.paused { IconName::Play } else { IconName::Pause })
+                    .menu_item(if self.paused {
+                        "恢复记录"
+                    } else {
+                        "暂停记录"
+                    })
+                    .icon(if self.paused {
+                        IconName::Play
+                    } else {
+                        IconName::Pause
+                    })
                     .checked(self.paused)
                     .clicked()
                 {
                     action = Some(Action::TogglePause);
                 }
                 if self.timed_pause_enabled
-                    && ui.menu_item(format_args!("暂停 {} 分钟", self.timed_pause_minutes))
+                    && ui
+                        .menu_item(format_args!("暂停 {} 分钟", self.timed_pause_minutes))
                         .icon(IconName::Pause)
                         .clicked()
                 {
