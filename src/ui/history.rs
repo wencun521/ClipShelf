@@ -508,6 +508,17 @@ impl HistoryApp {
             ui.open_dialog("note");
         }
 
+        // 备注关闭后的首帧，CPUI 的 Esc 目标可能仍指向上一帧的备注弹窗。
+        // 主窗口知道实际还开着哪个弹层，直接让 Esc 关闭当前最上层。
+        if (self.note_editor.is_some() || self.detail_open) && ui.take_key(Key::Escape) {
+            if self.note_editor.is_some() {
+                ui.close_dialog("note");
+                self.note_editor = None;
+            } else {
+                ui.close_dialog("detail");
+                self.dismiss_detail();
+            }
+        }
         self.detail_sheet(ui);
         self.note_dialog(ui);
 

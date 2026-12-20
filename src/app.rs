@@ -1668,6 +1668,13 @@ mod tests {
             assert!(app.detail_open);
             click_history_control(&mut context, &mut target, app, "编辑备注");
             assert!(context.frame(&mut target, app).ime);
+            context.input.push_key(cpui::Key::Escape);
+            context.frame(&mut target, app);
+            assert!(app.note_editor.is_none());
+            assert!(app.detail_open);
+
+            click_history_control(&mut context, &mut target, app, "编辑备注");
+            assert!(context.frame(&mut target, app).ime);
             assert_eq!(app.note_editor.as_ref().unwrap().draft, "地址");
             context.input.push_key(cpui::Key::Home);
             context.frame(&mut target, app);
