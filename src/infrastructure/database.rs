@@ -19,7 +19,7 @@ pub const DEFAULT_CAPACITY: i64 = 1_000;
 pub const RETENTION_SETTING: &str = "retention_days";
 pub const RETENTION_OPTIONS: [(i64, &str); 4] =
     [(0, "不限"), (7, "7 天"), (30, "30 天"), (90, "90 天")];
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// 图片记录或文件预览需要的图片数据。
 pub struct ImagePayload {
@@ -108,6 +108,11 @@ pub enum Command {
     SetFavorite {
         id: i64,
         favorite: bool,
+        reply: Sender<Reply>,
+    },
+    SetPhraseName {
+        id: i64,
+        name: String,
         reply: Sender<Reply>,
     },
     Delete {
@@ -264,6 +269,12 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                 respond(
                     reply,
                     set_favorite(db!(), id, favorite).map(|affected| Reply::Done { affected }),
+                );
+            }
+            Command::SetPhraseName { id, name, reply } => {
+                respond(
+                    reply,
+                    set_phrase_name(db!(), id, &name).map(|affected| Reply::Done { affected }),
                 );
             }
             Command::Delete { id, reply } => {
@@ -531,7 +542,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
-    if version < SCHEMA_VERSION {
+    if version < 6 {
         conn.execute_batch(
             "BEGIN;
              CREATE TABLE IF NOT EXISTS excluded_apps (
@@ -539,6 +550,14 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                  path     TEXT NOT NULL
              );
              PRAGMA user_version = 6;
+             COMMIT;",
+        )?;
+    }
+    if version < SCHEMA_VERSION {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE history_items ADD COLUMN phrase_name TEXT;
+             PRAGMA user_version = 7;
              COMMIT;",
         )?;
     }
@@ -574,6 +593,7 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
         id: row.get("id")?,
         kind: ItemKind::from_code(row.get("kind")?),
         content: row.get("content")?,
+        phrase_name: row.get("phrase_name")?,
         source_exe: row.get("source_exe")?,
         image_width: row.get::<_, i64>("image_width")?.max(0) as u32,
         image_height: row.get::<_, i64>("image_height")?.max(0) as u32,
@@ -596,8 +616,7 @@ fn row_to_full_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
 
 /// 列表查询不带原图，避免把大块 BLOB 读进内存。
 const COLUMNS: &str =
-    "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe";
-const FULL_COLUMNS: &str = "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe, image_png";
+    "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe, phrase_name";
 
 fn upsert(conn: &mut Connection, item: NewItem, source_exe: Option<&str>) -> Result<Reply, String> {
     let (kind, content, hash, image, byte_size) = match item {
@@ -826,17 +845,16 @@ fn search(
 ) -> Result<Reply, String> {
     let pattern = like_pattern(query);
     let filter = scope.where_clause();
-    let filter = if filter.is_empty() {
+    let scope_filter = if filter.is_empty() {
         String::new()
     } else {
         format!("AND {filter}")
     };
+    let matches =
+        format!("(content LIKE ?1 ESCAPE '\\' OR phrase_name LIKE ?1 ESCAPE '\\') {scope_filter}");
     let total: i64 = conn
         .query_row(
-            &format!(
-                "SELECT COUNT(*) FROM history_items
-                  WHERE content LIKE ?1 ESCAPE '\\' {filter}"
-            ),
+            &format!("SELECT COUNT(*) FROM history_items WHERE {matches}"),
             params![pattern],
             |row| row.get(0),
         )
@@ -844,7 +862,7 @@ fn search(
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {COLUMNS} FROM history_items
-              WHERE content LIKE ?1 ESCAPE '\\' {filter}
+              WHERE {matches}
               ORDER BY is_pinned DESC, last_copied_at DESC, id DESC
               LIMIT ?2 OFFSET ?3"
         ))
@@ -859,13 +877,7 @@ fn search(
 }
 
 fn get(conn: &Connection, id: i64) -> Result<Option<HistoryItem>, String> {
-    conn.query_row(
-        &format!("SELECT {FULL_COLUMNS} FROM history_items WHERE id = ?1"),
-        params![id],
-        row_to_full_item,
-    )
-    .optional()
-    .map_err(to_msg)
+    load(conn, id).map_err(to_msg)
 }
 
 fn set_pinned(conn: &Connection, id: i64, pinned: bool) -> Result<usize, String> {
@@ -880,6 +892,16 @@ fn set_favorite(conn: &Connection, id: i64, favorite: bool) -> Result<usize, Str
     conn.execute(
         "UPDATE history_items SET is_favorite = ?1 WHERE id = ?2",
         params![i64::from(favorite), id],
+    )
+    .map_err(to_msg)
+}
+
+fn set_phrase_name(conn: &Connection, id: i64, name: &str) -> Result<usize, String> {
+    let name = name.trim();
+    let name = (!name.is_empty()).then_some(name);
+    conn.execute(
+        "UPDATE history_items SET phrase_name = ?1 WHERE id = ?2",
+        params![name, id],
     )
     .map_err(to_msg)
 }
@@ -979,7 +1001,7 @@ fn excluded_apps(conn: &Connection) -> Result<Vec<String>, String> {
 /// 只读查询，供自检在重开数据库后验证持久化。
 pub fn load(conn: &Connection, id: i64) -> rusqlite::Result<Option<HistoryItem>> {
     conn.query_row(
-        &format!("SELECT {FULL_COLUMNS} FROM history_items WHERE id = ?1"),
+        &format!("SELECT {COLUMNS}, image_png FROM history_items WHERE id = ?1"),
         params![id],
         row_to_full_item,
     )
@@ -1203,11 +1225,12 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, SCHEMA_VERSION);
         let item = get(&conn, 1).unwrap().unwrap();
         assert_eq!(item.kind, ItemKind::Text);
         assert_eq!(item.content, "旧记录");
         assert!(item.source_exe.is_none());
+        assert!(item.phrase_name.is_none());
         let byte_size: i64 = conn
             .query_row("SELECT byte_size FROM history_items WHERE id = 1", [], |row| row.get(0))
             .unwrap();
@@ -1353,6 +1376,53 @@ mod tests {
                 favorites: 1,
             }
         );
+    }
+
+    #[test]
+    fn notes_survive_reopening_and_favorite_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phrases.db");
+        let mut conn = open(&path).unwrap();
+        let Reply::Upserted { item, .. } = upsert(&mut conn, text("原始正文")).unwrap() else {
+            panic!("unexpected reply");
+        };
+        let id = item.id;
+        assert_eq!(set_phrase_name(&conn, id, "旧名称").unwrap(), 1);
+        assert_eq!(set_phrase_name(&conn, id, "  收货%_地址  ").unwrap(), 1);
+        upsert(&mut conn, text(&item.content)).unwrap();
+        drop(conn);
+        let conn = open(&path).unwrap();
+
+        let Reply::Items { items, total } =
+            search(&conn, "%_", 0, 1, Scope::All).unwrap()
+        else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(total, 1);
+        assert_eq!(items[0].id, id);
+        assert_eq!(items[0].phrase_name.as_deref(), Some("收货%_地址"));
+        assert_eq!(items[0].content, "原始正文");
+        assert_eq!(items[0].copy_count, 2);
+
+        let search_total = |query, scope| match search(&conn, query, 0, 10, scope).unwrap() {
+            Reply::Items { total, .. } => total,
+            _ => panic!("unexpected reply"),
+        };
+        assert_eq!(search_total("原始", Scope::All), 1);
+        assert_eq!(search_total("旧名称", Scope::All), 0);
+        assert_eq!(search_total("收货", Scope::Images), 0);
+        assert_eq!(search_total("收货", Scope::Files), 0);
+        assert_eq!(search_total("收货", Scope::Pinned), 0);
+        assert_eq!(search_total("收货", Scope::Favorites), 0);
+
+        set_favorite(&conn, id, true).unwrap();
+        assert_eq!(search_total("收货", Scope::Favorites), 1);
+        set_favorite(&conn, id, false).unwrap();
+        assert_eq!(search_total("收货", Scope::Favorites), 0);
+        assert_eq!(search_total("收货", Scope::All), 1);
+        set_phrase_name(&conn, id, "  ").unwrap();
+        assert!(get(&conn, id).unwrap().unwrap().phrase_name.is_none());
+        assert_eq!(search_total("收货", Scope::All), 0);
     }
 
     #[test]

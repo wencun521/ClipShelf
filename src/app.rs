@@ -20,7 +20,7 @@ use crate::infrastructure::windows::autostart;
 use crate::infrastructure::windows::clipboard;
 use crate::infrastructure::windows::paste::{PendingPaste, Target};
 use crate::infrastructure::windows::{preview, shell_icon};
-use crate::session::{Session, fmt_absolute_time, fmt_relative_time};
+use crate::session::{Session, fmt_absolute_time};
 
 pub const APP_ID: &str = "com.local.clipboard-history";
 
@@ -100,6 +100,7 @@ pub(crate) struct RowView {
     pub(crate) id: i64,
     pub(crate) kind: ItemKind,
     pub(crate) preview: String,
+    pub(crate) phrase_name: Option<String>,
     pub(crate) source_exe: Option<String>,
     pub(crate) can_preview: bool,
     pub(crate) icon: (cpui::IconName, Option<cpui::Color>),
@@ -143,6 +144,7 @@ impl RowView {
             kind: item.kind,
             icon: (icon, tint),
             preview,
+            phrase_name: item.phrase_name.clone(),
             source_exe: item.source_exe.clone(),
             can_preview,
             type_label,
@@ -182,6 +184,13 @@ pub(crate) enum Action {
     ExcludeSource(i64),
     Delete(i64),
     Clear,
+}
+
+pub(crate) struct NoteEditor {
+    pub(crate) id: i64,
+    pub(crate) original: String,
+    pub(crate) draft: String,
+    pub(crate) error: Option<String>,
 }
 
 pub struct HistoryApp {
@@ -242,10 +251,10 @@ pub struct HistoryApp {
     pause_timer: Option<BackgroundDeadline>,
     resumed_at: Option<Instant>,
     pub(crate) detail_item: Option<HistoryItem>,
+    pub(crate) note_editor: Option<NoteEditor>,
     /// 图片记录详情里的大图，打开详情时解码一次。
     pub(crate) detail_bitmap: Option<Bitmap>,
     previews: preview::PreviewFiles,
-    pub(crate) detail_time: String,
     pub(crate) detail_open: bool,
     /// 已打开系统保存对话框的图片记录，等待用户选择路径。
     pending_image_save: Option<i64>,
@@ -386,9 +395,9 @@ impl HistoryApp {
             pause_timer: None,
             resumed_at: None,
             detail_item: None,
+            note_editor: None,
             detail_bitmap: None,
             previews: Default::default(),
-            detail_time: String::new(),
             detail_open: false,
             pending_image_save: None,
             menu_row_id: None,
@@ -465,13 +474,38 @@ impl HistoryApp {
                 return false;
             }
         };
-        self.detail_time = fmt_relative_time(item.last_copied_at);
         self.detail_bitmap = item
             .image
             .as_deref()
             .and_then(|png| Bitmap::from_png(png).ok());
         self.detail_item = Some(item);
         self.detail_open = true;
+        true
+    }
+
+    pub(crate) fn open_note_editor(&mut self, id: i64) -> bool {
+        let note = self
+            .detail_item
+            .as_ref()
+            .filter(|item| item.id == id)
+            .map(|item| &item.phrase_name)
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map(|row| &row.phrase_name)
+            });
+        let Some(note) = note else {
+            self.status = "记录已失效".into();
+            return false;
+        };
+        let original = note.clone().unwrap_or_default();
+        self.note_editor = Some(NoteEditor {
+            id,
+            draft: original.clone(),
+            original,
+            error: None,
+        });
         true
     }
 
@@ -849,10 +883,11 @@ impl HistoryApp {
         }
     }
 
-    /// 关闭详情抽屉并释放大图。
+    /// 收起主窗口弹层并释放详情预览。
     pub(crate) fn dismiss_detail(&mut self) {
         self.detail_open = false;
         self.detail_item = None;
+        self.note_editor = None;
         self.detail_bitmap = None;
     }
 
@@ -1597,6 +1632,165 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_text_notes_can_be_edited_from_the_menu_and_detail() {
+        with_test_app("com.local.clipboard-history-note-test", |app| {
+            use crate::domain::ClipboardCapture;
+
+            app.acknowledge_privacy();
+            app.session
+                .upsert(&ClipboardCapture::Text("原始正文".into()), None)
+                .unwrap();
+            app.refresh();
+
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            let mut context = cpui::Context::new(theme);
+            let mut target = cpui::Offscreen::new(345.0, 440.0, 1.0).unwrap();
+            context.input.pointer = Some((135.0, 160.0));
+            context.frame(&mut target, app);
+            context.input.secondary = true;
+            context.frame(&mut target, app);
+            context.frame(&mut target, app);
+            click_history_control(&mut context, &mut target, app, "添加备注");
+            assert!(context.frame(&mut target, app).ime);
+            context.input.text.push_str("地址");
+            context.frame(&mut target, app);
+            context.input.push_key(cpui::Key::Enter);
+            context.frame(&mut target, app);
+            assert!(app.note_editor.is_none());
+            assert_eq!(app.rows[0].phrase_name.as_deref(), Some("地址"));
+
+            context.input.command = true;
+            context.input.push_key(cpui::Key::Enter);
+            context.frame(&mut target, app);
+            context.input.command = false;
+            context.frame(&mut target, app);
+            assert!(app.detail_open);
+            click_history_control(&mut context, &mut target, app, "编辑备注");
+            assert!(context.frame(&mut target, app).ime);
+            assert_eq!(app.note_editor.as_ref().unwrap().draft, "地址");
+            context.input.push_key(cpui::Key::Home);
+            context.frame(&mut target, app);
+            context.input.text.push_str("收货");
+            context.frame(&mut target, app);
+            context.input.push_key(cpui::Key::Enter);
+            context.frame(&mut target, app);
+            assert!(app.note_editor.is_none());
+            assert!(app.detail_open);
+            assert_eq!(
+                app.detail_item.as_ref().unwrap().phrase_name.as_deref(),
+                Some("收货地址")
+            );
+            context.input.push_key(cpui::Key::Escape);
+            context.frame(&mut target, app);
+            assert!(!app.detail_open);
+
+            cpui::doctest::update(|control| app.show_window(control));
+            assert!(context.frame(&mut target, app).ime);
+            context.input.text.push_str("收货");
+            context.frame(&mut target, app);
+            assert_eq!(app.total, 1);
+            assert_eq!(app.items[0].content, "原始正文");
+        });
+    }
+
+    #[test]
+    fn image_and_file_details_support_notes_and_actions_at_minimum_width() {
+        with_test_app("com.local.clipboard-history-detail-test", |app| {
+            use crate::domain::ClipboardCapture;
+
+            app.acknowledge_privacy();
+            app.session
+                .upsert(
+                    &ClipboardCapture::Image(
+                        include_bytes!("../docs/brand/assets/export/icon-128.png").to_vec(),
+                    ),
+                    None,
+                )
+                .unwrap();
+            app.session
+                .upsert(
+                    &ClipboardCapture::Files(vec![r"C:\示例\项目清单.txt".into()]),
+                    None,
+                )
+                .unwrap();
+
+            let mut theme = cpui::Theme::light();
+            theme.motion = 0.0;
+            for (filter, labels, note) in [
+                (Filter::Images, ["复制图片", "另存为…"], "参考截图"),
+                (Filter::Files, ["复制路径", "打开位置"], "交付资料"),
+            ] {
+                app.filter = filter;
+                app.refresh();
+                let mut context = cpui::Context::new(theme);
+                let mut target = cpui::Offscreen::new(345.0, 440.0, 1.0).unwrap();
+                context.frame(&mut target, app);
+                context.input.command = true;
+                context.input.push_key(cpui::Key::Enter);
+                context.frame(&mut target, app);
+                context.input.command = false;
+                context.frame(&mut target, app);
+                assert!(app.detail_open);
+                click_history_control(&mut context, &mut target, app, "添加备注");
+                assert!(context.frame(&mut target, app).ime);
+                context.input.text.push_str(note);
+                context.frame(&mut target, app);
+                context.input.push_key(cpui::Key::Enter);
+                context.frame(&mut target, app);
+                assert!(app.note_editor.is_none());
+                assert_eq!(app.rows[0].phrase_name.as_deref(), Some(note));
+                let (items, total) = app.session.search(note, 0, 10, filter.scope()).unwrap();
+                assert_eq!(total, 1);
+                assert_eq!(items[0].id, app.rows[0].id);
+                for label in labels {
+                    let bounds = context
+                        .accessibility()
+                        .nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(label))
+                        .and_then(|(_, node)| node.bounds())
+                        .unwrap_or_else(|| panic!("missing control: {label}"));
+                    assert!(bounds.x0 >= 0.0 && bounds.x1 <= 345.0, "{label}: {bounds:?}");
+                }
+                if filter == Filter::Images {
+                    let output = click_history_control(&mut context, &mut target, app, "另存为…");
+                    let (request, _) = output.file_dialog.expect("image save dialog");
+                    context.input.file_dialog = Some((request, Vec::new()));
+                    context.frame(&mut target, app);
+                    assert!(app.detail_open);
+                    assert!(app.pending_image_save.is_none());
+                }
+                click_history_control(&mut context, &mut target, app, "关闭");
+                assert!(!app.detail_open);
+            }
+        });
+    }
+
+    fn click_history_control(
+        context: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut HistoryApp,
+        label: &str,
+    ) -> cpui::FrameOutput {
+        let bounds = context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("missing control: {label}"));
+        context.input.pointer = Some((
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        ));
+        context.input.pressed = true;
+        context.frame(target, app);
+        context.input.released = true;
+        context.frame(target, app)
+    }
+
+    #[test]
     fn timed_pause_can_be_extended_or_resumed_early() {
         with_test_app("com.local.clipboard-history-pause-test", |app| {
             let waker = Waker::new(|| {});
@@ -1651,6 +1845,7 @@ mod tests {
             id: 1,
             kind,
             content: content.into(),
+            phrase_name: None,
             source_exe: None,
             image_width: 1600,
             image_height: 900,

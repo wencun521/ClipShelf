@@ -157,6 +157,7 @@ impl HistoryApp {
         let theme = ui.theme();
         let mut action: Option<Action> = None;
         let mut open_detail: Option<i64> = None;
+        let mut edit_note: Option<i64> = None;
 
         self.header(ui);
 
@@ -174,13 +175,18 @@ impl HistoryApp {
                     let search = ui
                         .text_input(&mut self.query)
                         .unframed()
-                        .placeholder("搜索剪贴板…")
+                        .placeholder("搜索内容或备注…")
                         .icon(IconName::Search)
                         .autofocus()
                         .clearable()
                         .w_fill()
                         .response();
-                    if self.focus_search_pending && ui.window_focused() && !self.privacy_pending {
+                    if self.focus_search_pending
+                        && ui.window_focused()
+                        && !self.privacy_pending
+                        && !self.detail_open
+                        && self.note_editor.is_none()
+                    {
                         ui.focus(&search);
                         self.focus_search_pending = false;
                     }
@@ -239,6 +245,7 @@ impl HistoryApp {
         // 隐私提示是模态弹层：打开时不能抢走它的 Esc，也不能让方向键和 Enter 落到列表。
         // 右键菜单打开时，方向键和 Enter 属于菜单，列表不再处理。
         let selecting = !self.detail_open
+            && self.note_editor.is_none()
             && !self.privacy_pending
             && !ui.is_dialog_open("privacy")
             && self.menu_row_id.is_none();
@@ -389,6 +396,9 @@ impl HistoryApp {
                                                 Some(MenuChoice::Detail(id)) => {
                                                     open_detail = Some(id)
                                                 }
+                                                Some(MenuChoice::EditNote(id)) => {
+                                                    edit_note = Some(id)
+                                                }
                                                 None => {}
                                             }
                                         } else {
@@ -399,6 +409,15 @@ impl HistoryApp {
                                                 .truncate();
                                         }
                                     });
+                                if let Some(name) = &row.phrase_name {
+                                    ui.text(name)
+                                        .w_fill()
+                                        .text_size(13)
+                                        .font_semibold()
+                                        .text_color(theme.accent)
+                                        .truncate()
+                                        .tooltip(name);
+                                }
                                 row_preview(ui, row);
                             });
                         });
@@ -449,18 +468,20 @@ impl HistoryApp {
                         can_preview: row.can_preview,
                         pinned: row.pinned,
                         favorite: row.favorite,
+                        has_note: row.phrase_name.is_some(),
                         has_source: row.source_exe.is_some(),
                     });
                 if let Some(target) = target {
                     match ui
                         .context_menu(&response)
-                        .children(|ui| item_menu::items(ui, target, true))
+                        .children(|ui| item_menu::items(ui, target))
                     {
                         Some(Some(choice)) => {
                             self.menu_row_id = None;
                             match choice {
                                 MenuChoice::Action(next) => action = Some(next),
                                 MenuChoice::Detail(id) => open_detail = Some(id),
+                                MenuChoice::EditNote(id) => edit_note = Some(id),
                             }
                         }
                         Some(None) => {}
@@ -481,168 +502,14 @@ impl HistoryApp {
             ui.open_dialog("detail");
         }
 
-        // 借用详情而不是每帧克隆正文。
-        let mut sheet_action: Option<Action> = None;
-        if let Some(item) = self.detail_item.as_ref() {
-            let pin_label = if item.is_pinned {
-                "取消置顶"
-            } else {
-                "置顶"
-            };
-            let favorite_label = if item.is_favorite {
-                "取消收藏"
-            } else {
-                "收藏"
-            };
-            let detail_time = self.detail_time.as_str();
-            let kind = item.kind;
-            let file_count = item.file_count();
-            let bitmap = self.detail_bitmap.as_ref();
-            let width = (ui.window_size().0 - 16.0).min(408.0);
-            let _ = ui.sheet("detail").title("详情").size(width).children(|ui| {
-                ui.column().h_fill().w_fill().gap(10).children(|ui| {
-                    ui.row().gap(6).children(|ui| {
-                        match kind {
-                            ItemKind::Image => {
-                                ui.badge(format_args!(
-                                    "图片 · {} × {}",
-                                    item.image_width, item.image_height
-                                ));
-                            }
-                            ItemKind::Files => {
-                                ui.badge(format_args!("{file_count} 个项目"));
-                            }
-                            ItemKind::Text => {}
-                        }
-                        ui.badge(format_args!("{} 次复制", item.copy_count));
-                        ui.badge(detail_time);
-                    });
-                    if kind == ItemKind::Image {
-                        ui.scroll()
-                            .fill()
-                            .w_fill()
-                            .bordered()
-                            .rounded_md()
-                            .bg_muted()
-                            .p(12)
-                            .children(|ui| {
-                                match bitmap {
-                                    Some(bitmap) => {
-                                        let (image_w, image_h) = bitmap.size();
-                                        let mut width = ui.available_width().max(80.0);
-                                        let mut height =
-                                            width * image_h as f32 / image_w.max(1) as f32;
-                                        // 过高的长图缩到一屏内，仍然可以滚动查看。
-                                        if height > 460.0 {
-                                            width *= 460.0 / height;
-                                            height = 460.0;
-                                        }
-                                        ui.image(bitmap).size(width, height).alt("图片预览");
-                                    }
-                                    None => {
-                                        ui.text("图片数据不可用，请重新复制。").muted();
-                                    }
-                                }
-                            });
-                    } else {
-                        ui.scroll()
-                            .fill()
-                            .w_fill()
-                            .bordered()
-                            .rounded_md()
-                            .bg_muted()
-                            .p(12)
-                            .children(|ui| {
-                                ui.column().w_fill().gap(8).children(|ui| {
-                                    // 复制的文件里带图片时，先显示图片再列出路径。
-                                    if kind == ItemKind::Files
-                                        && let Some(bitmap) = bitmap
-                                    {
-                                        let (image_w, image_h) = bitmap.size();
-                                        let mut width = ui.available_width().max(80.0);
-                                        let mut height =
-                                            width * image_h as f32 / image_w.max(1) as f32;
-                                        if height > 240.0 {
-                                            width *= 240.0 / height;
-                                            height = 240.0;
-                                        }
-                                        ui.image(bitmap).size(width, height).alt("图片预览");
-                                    }
-                                    ui.text(&item.content)
-                                        .text_size(13.0)
-                                        .line_height(20.0)
-                                        .selectable();
-                                });
-                            });
-                    }
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        if ui.button("复制").icon(IconName::Copy).primary().clicked() {
-                            sheet_action = Some(Action::Copy(item.id));
-                        }
-                        let pin = ui.button(pin_label).icon(IconName::Pin).outline();
-                        let pin = if narrow {
-                            pin.icon_only().tooltip(pin_label)
-                        } else {
-                            pin
-                        };
-                        if pin.clicked() {
-                            sheet_action = Some(Action::Pin(item.id, !item.is_pinned));
-                        }
-                        let favorite = ui.button(favorite_label).icon(IconName::Star).outline();
-                        let favorite = if narrow {
-                            favorite.icon_only().tooltip(favorite_label)
-                        } else {
-                            favorite
-                        };
-                        if favorite.clicked() {
-                            sheet_action = Some(Action::Favorite(item.id, !item.is_favorite));
-                        }
-                        // 详情里的「更多」复用列表右键的同一份动作表。
-                        let more = ui
-                            .button("更多操作")
-                            .icon(IconName::More)
-                            .icon_only()
-                            .outline()
-                            .aria_label("更多操作")
-                            .tooltip("更多操作")
-                            .response();
-                        let menu_target = MenuTarget {
-                            id: item.id,
-                            kind: item.kind,
-                            can_preview: crate::infrastructure::windows::preview::available(item),
-                            pinned: item.is_pinned,
-                            favorite: item.is_favorite,
-                            has_source: item.source_exe.is_some(),
-                        };
-                        if let Some(Some(choice)) = ui
-                            .dropdown_menu(&more)
-                            .children(|ui| item_menu::items(ui, menu_target, false))
-                            && let MenuChoice::Action(next) = choice
-                        {
-                            sheet_action = Some(next);
-                        }
-                        ui.spacer();
-                        let delete = ui.button("删除").icon(IconName::Trash).ghost();
-                        let delete = if narrow {
-                            delete.icon_only().tooltip("删除")
-                        } else {
-                            delete
-                        };
-                        if delete.clicked() {
-                            sheet_action = Some(Action::Delete(item.id));
-                        }
-                    });
-                });
-            });
+        if let Some(id) = edit_note
+            && self.open_note_editor(id)
+        {
+            ui.open_dialog("note");
         }
-        if let Some(sheet_action) = sheet_action {
-            ui.close_dialog("detail");
-            self.dismiss_detail();
-            self.perform(sheet_action, ui);
-        }
-        if ui.dialog_dismissed("detail") {
-            self.dismiss_detail();
-        }
+
+        self.detail_sheet(ui);
+        self.note_dialog(ui);
 
         // 首次启动的隐私提示：确认或关闭后写入标记，之后不再出现。
         if self.privacy_pending {
@@ -680,6 +547,193 @@ impl HistoryApp {
 
         if let Some(action) = action {
             self.perform(action, ui);
+        }
+    }
+
+    fn detail_sheet(&mut self, ui: &mut Ui<'_>) {
+        let Some(item) = self.detail_item.as_ref() else {
+            return;
+        };
+        let title = match item.kind {
+            ItemKind::Text => "原文",
+            ItemKind::Image => "图片预览",
+            ItemKind::Files => "文件路径",
+        };
+        let id = item.id;
+        let (primary_label, primary_icon, primary_action) = match item.kind {
+            ItemKind::Text => ("复制", IconName::Copy, Action::Copy(id)),
+            ItemKind::Image => ("另存为…", IconName::Save, Action::SaveImage(id)),
+            ItemKind::Files => ("打开位置", IconName::FolderOpen, Action::RevealFiles(id)),
+        };
+        let secondary_action = match item.kind {
+            ItemKind::Text => None,
+            ItemKind::Image => Some(("复制图片", Action::Copy(id))),
+            ItemKind::Files => Some(("复制路径", Action::CopyPath(id))),
+        };
+        let width = (ui.window_size().0 - 16.0).min(408.0);
+        let mut edit_note = false;
+        let result = ui.sheet("detail").title(title).size(width).children(|ui| {
+            ui.column().h_fill().w_fill().gap(12).children(|ui| {
+                if let Some(note) = item.phrase_name.as_deref() {
+                    ui.row()
+                        .w_fill()
+                        .gap(8)
+                        .p(8)
+                        .rounded_md()
+                        .bg_muted()
+                        .items_center()
+                        .children(|ui| {
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.text("备注").muted().text_sm();
+                                ui.text(note)
+                                    .w_fill()
+                                    .font_semibold()
+                                    .truncate()
+                                    .tooltip(note);
+                            });
+                            edit_note = ui
+                                .button("编辑备注")
+                                .icon(IconName::Edit)
+                                .icon_only()
+                                .ghost()
+                                .tooltip("编辑备注")
+                                .clicked();
+                        });
+                } else {
+                    edit_note = ui.button("添加备注").icon(IconName::Edit).ghost().clicked();
+                }
+                ui.scroll().fill().w_fill().children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        if let Some(bitmap) = &self.detail_bitmap {
+                            let (image_width, image_height) = bitmap.size();
+                            let max_height = if item.kind == ItemKind::Image {
+                                460.0
+                            } else {
+                                240.0
+                            };
+                            let scale = (ui.available_width() / image_width as f32)
+                                .min(max_height / image_height as f32)
+                                .min(1.0);
+                            ui.row().w_fill().center().children(|ui| {
+                                ui.image(bitmap)
+                                    .size(image_width as f32 * scale, image_height as f32 * scale)
+                                    .alt("图片预览");
+                            });
+                        }
+                        if item.kind == ItemKind::Image {
+                            if self.detail_bitmap.is_some() {
+                                ui.text(format_args!(
+                                    "{} × {}",
+                                    item.image_width, item.image_height
+                                ))
+                                .muted()
+                                .text_sm();
+                            } else {
+                                ui.text("图片数据不可用，请重新复制。").muted();
+                            }
+                        } else {
+                            ui.text(&item.content)
+                                .w_fill()
+                                .text_size(14.0)
+                                .line_height(22.0)
+                                .selectable();
+                        }
+                    });
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    let close = ui.button("关闭").ghost().clicked();
+                    ui.spacer();
+                    let mut action = None;
+                    if let Some((label, next)) = secondary_action
+                        && ui.button(label).outline().clicked()
+                    {
+                        action = Some(next);
+                    }
+                    let primary = ui.button(primary_label).icon(primary_icon).primary();
+                    let primary = if item.kind == ItemKind::Image {
+                        primary.disabled(self.detail_bitmap.is_none())
+                    } else {
+                        primary
+                    };
+                    if primary.clicked() {
+                        action = Some(primary_action);
+                    }
+                    (close, action)
+                })
+            })
+        });
+        if ui.dialog_dismissed("detail") || matches!(result, Some((true, _))) {
+            ui.close_dialog("detail");
+            self.dismiss_detail();
+        } else if let Some((false, Some(action))) = result {
+            if matches!(action, Action::Copy(_) | Action::CopyPath(_)) {
+                ui.close_dialog("detail");
+                self.dismiss_detail();
+            }
+            self.perform(action, ui);
+        } else if edit_note && self.open_note_editor(id) {
+            ui.open_dialog("note");
+        }
+    }
+
+    fn note_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(editor) = self.note_editor.as_mut() else {
+            return;
+        };
+        let title = if editor.original.is_empty() {
+            "添加备注"
+        } else {
+            "编辑备注"
+        };
+        let result = ui.dialog("note").title(title).children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                let input = ui
+                    .text_input(&mut editor.draft)
+                    .placeholder("例如：收货地址")
+                    .aria_label("备注")
+                    .autofocus()
+                    .w_fill()
+                    .response();
+                if input.changed() {
+                    editor.error = None;
+                }
+                if let Some(error) = &editor.error {
+                    ui.text(error).text_sm();
+                }
+                let unchanged = editor.draft.trim() == editor.original;
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.spacer();
+                    let cancel = ui.button("取消").ghost().clicked();
+                    let save = ui.button("保存").primary().disabled(unchanged).clicked();
+                    (cancel, save || (!unchanged && input.submitted()))
+                })
+            })
+        });
+
+        if ui.dialog_dismissed("note") || matches!(result, Some((true, _))) {
+            ui.close_dialog("note");
+            self.note_editor = None;
+        } else if matches!(result, Some((false, true))) {
+            match self.session.set_phrase_name(editor.id, &editor.draft) {
+                Ok(()) => {
+                    let name = editor.draft.trim();
+                    if let Some(detail) = self.detail_item.as_mut()
+                        && detail.id == editor.id
+                    {
+                        detail.phrase_name = (!name.is_empty()).then(|| name.to_owned());
+                    }
+                    self.status = if name.is_empty() {
+                        "已移除备注"
+                    } else {
+                        "已保存备注"
+                    }
+                    .into();
+                    ui.close_dialog("note");
+                    self.note_editor = None;
+                    self.refresh();
+                }
+                Err(err) => editor.error = Some(format!("保存失败：{err}")),
+            }
         }
     }
 

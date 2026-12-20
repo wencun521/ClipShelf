@@ -163,6 +163,19 @@ impl Session {
         }
     }
 
+    pub fn set_phrase_name(&self, id: i64, name: &str) -> Result<(), String> {
+        match self.call(|reply| Command::SetPhraseName {
+            id,
+            name: name.to_owned(),
+            reply,
+        })? {
+            Reply::Done { affected: 1 } => Ok(()),
+            Reply::Done { .. } => Err("记录已失效".into()),
+            Reply::Error(err) => Err(err),
+            _ => Err("意外的存储回复".into()),
+        }
+    }
+
     pub fn delete(&self, id: i64) -> Result<usize, String> {
         match self.call(|reply| Command::Delete { id, reply })? {
             Reply::Done { affected } => Ok(affected),
@@ -506,36 +519,6 @@ pub fn fmt_time(timestamp: i64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "-".to_string())
-}
-
-/// 列表里的相对时间：刚刚、N 分钟前、今天 14:32、昨天 18:04、12月10日。
-pub fn fmt_relative_time(timestamp: i64) -> String {
-    let Some(utc) = chrono::DateTime::from_timestamp(timestamp, 0) else {
-        return "-".to_string();
-    };
-    let local = utc.with_timezone(&chrono::Local);
-    let now = chrono::Local::now();
-    let seconds = (now.timestamp() - local.timestamp()).max(0);
-    if seconds < 60 {
-        return "刚刚".to_string();
-    }
-    if seconds < 3_600 {
-        return format!("{} 分钟前", seconds / 60);
-    }
-    if seconds < 6 * 3_600 {
-        return format!("{} 小时前", seconds / 3_600);
-    }
-    let today = now.date_naive();
-    let day = local.date_naive();
-    if day == today {
-        format!("今天 {}", local.format("%H:%M"))
-    } else if day == today - chrono::Duration::days(1) {
-        format!("昨天 {}", local.format("%H:%M"))
-    } else if day.year() == today.year() {
-        format!("{}月{}日", day.month(), day.day())
-    } else {
-        format!("{}年{}月{}日", day.year(), day.month(), day.day())
-    }
 }
 
 /// 列表右上角的绝对时间：今天 14:32、昨天 18:04、12-10 09:20、2025-12-10。

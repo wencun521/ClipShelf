@@ -1,4 +1,4 @@
-//! 历史记录的右键动作表：列表右键与详情「更多」共用同一套分组和文案。
+//! 历史记录的右键菜单。
 
 use cpui::{IconName, Ui};
 
@@ -13,21 +13,20 @@ pub(crate) struct MenuTarget {
     pub(crate) can_preview: bool,
     pub(crate) pinned: bool,
     pub(crate) favorite: bool,
+    pub(crate) has_note: bool,
     pub(crate) has_source: bool,
 }
 
-/// 菜单选择；详情不是 `Action`，由调用方打开抽屉。
+/// 菜单选择。详情和备注由调用方打开对应面板。
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum MenuChoice {
     Action(Action),
     Detail(i64),
+    EditNote(i64),
 }
 
 /// 在一个已经打开的菜单面板里声明动作，返回本次选中的条目。
-///
-/// 分组顺序固定：取用 → 查看/导出 → 整理 → 删除。`with_detail` 在详情抽屉里为
-/// `false`，避免出现点了没有反应的「详情」。
-pub(crate) fn items(ui: &mut Ui<'_>, target: MenuTarget, with_detail: bool) -> Option<MenuChoice> {
+pub(crate) fn items(ui: &mut Ui<'_>, target: MenuTarget) -> Option<MenuChoice> {
     let mut choice = None;
 
     // 取用
@@ -63,11 +62,8 @@ pub(crate) fn items(ui: &mut Ui<'_>, target: MenuTarget, with_detail: bool) -> O
     }
 
     // 查看/导出
-    let has_view = with_detail || matches!(target.kind, ItemKind::Image | ItemKind::Files);
-    if has_view {
-        ui.menu_separator();
-    }
-    if with_detail && ui.menu_item("详情").icon(IconName::Eye).clicked() {
+    ui.menu_separator();
+    if ui.menu_item("详情").icon(IconName::Eye).clicked() {
         choice = Some(MenuChoice::Detail(target.id));
     }
     if target.can_preview && ui.menu_item("预览").icon(IconName::Expand).clicked() {
@@ -93,6 +89,17 @@ pub(crate) fn items(ui: &mut Ui<'_>, target: MenuTarget, with_detail: bool) -> O
 
     // 整理
     ui.menu_separator();
+    if ui
+        .menu_item(if target.has_note {
+            "编辑备注"
+        } else {
+            "添加备注"
+        })
+        .icon(IconName::Edit)
+        .clicked()
+    {
+        choice = Some(MenuChoice::EditNote(target.id));
+    }
     if ui
         .menu_item(if target.favorite {
             "取消收藏"

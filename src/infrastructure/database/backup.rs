@@ -13,7 +13,7 @@ const TABLES: [(&str, &str); 3] = [
     (
         "history_items",
         "id, kind, content, content_hash, image_png, thumb_png, image_width, image_height, \
-         byte_size, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe",
+         byte_size, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe, phrase_name",
     ),
     ("settings", "key, value"),
     ("excluded_apps", "path_key, path"),
@@ -202,6 +202,7 @@ mod tests {
         insert(&mut live, NewItem::Text(text.content.clone()));
         database::set_pinned(&live, text.id, true).unwrap();
         database::set_favorite(&live, text.id, true).unwrap();
+        database::set_phrase_name(&live, text.id, "备份名称").unwrap();
         let png = include_bytes!("../../../docs/brand/assets/export/icon-16.png").to_vec();
         let image = insert(
             &mut live,
@@ -233,6 +234,7 @@ mod tests {
         assert_eq!(restored.copy_count, 2);
         assert_eq!(restored.source_exe, text.source_exe);
         assert!(restored.is_pinned && restored.is_favorite);
+        assert_eq!(restored.phrase_name.as_deref(), Some("备份名称"));
         let restored_image = database::get(&live, image.id).unwrap().unwrap();
         assert_eq!(restored_image.image.as_deref(), Some(png.as_slice()));
         assert_eq!(restored_image.thumbnail.as_deref(), Some(png.as_slice()));
@@ -295,16 +297,19 @@ mod tests {
         let live = database::open(&live_path).unwrap();
         let mut old = database::open(&source).unwrap();
         insert(&mut old, NewItem::Text("来自旧版本".into()));
-        old.execute_batch("DROP TABLE excluded_apps; PRAGMA user_version = 5")
-            .unwrap();
+        old.execute_batch(
+            "ALTER TABLE history_items DROP COLUMN phrase_name;
+             DROP TABLE excluded_apps;
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
 
         let prepared = prepare_restore(source, &live_path).unwrap();
         assert_eq!(prepared.records, 1);
         restore(prepared, &live_path).unwrap();
-        assert_eq!(
-            database::get(&live, 1).unwrap().unwrap().content,
-            "来自旧版本"
-        );
+        let restored = database::get(&live, 1).unwrap().unwrap();
+        assert_eq!(restored.content, "来自旧版本");
+        assert!(restored.phrase_name.is_none());
         let version: i64 = old
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();

@@ -33,6 +33,7 @@ pub struct HistoryItem {
     pub kind: ItemKind,
     /// 文本正文；文件记录是换行分隔的路径列表；图片记录是尺寸描述，仅用于检索。
     pub content: String,
+    pub phrase_name: Option<String>,
     /// 最近一次复制时识别到的来源程序路径。
     pub source_exe: Option<String>,
     pub image_width: u32,
@@ -115,6 +116,7 @@ mod tests {
             id: 1,
             kind: ItemKind::Files,
             content: content.into(),
+            phrase_name: None,
             source_exe: None,
             image_width: 0,
             image_height: 0,
@@ -134,6 +136,7 @@ mod tests {
             id: 1,
             kind: ItemKind::Text,
             content: "第一行\r\n第二行".into(),
+            phrase_name: None,
             source_exe: None,
             image_width: 0,
             image_height: 0,
