@@ -65,6 +65,7 @@ impl HistoryApp {
         let autostart_status = self.autostart_status.clone();
         let mut appearance = self.appearance;
         let appearance_status = self.appearance_status.clone();
+        let mut hide_on_blur = self.hide_on_blur;
         let storage_path = self.storage_path.clone();
         let storage_locked = self.storage_locked;
         let storage_status = self.storage_status.clone();
@@ -73,6 +74,7 @@ impl HistoryApp {
         let (mut begin, mut cancel, mut reset) = (false, false, false);
         let (mut save_capacity, mut toggle_autostart) = (false, false);
         let mut save_appearance = false;
+        let mut save_hide_on_blur = false;
         let (mut pick_folder, mut reset_location) = (false, false);
         let (mut export_backup, mut choose_restore) = (false, false);
         let mut pick_excluded_app = false;
@@ -380,9 +382,17 @@ impl HistoryApp {
 
                             ui.separator();
 
-                            ui.text("主题只影响本机界面外观，不改变记录内容，也不需要网络。")
+                            save_hide_on_blur = ui
+                                .switch(&mut hide_on_blur, "失焦时收起到托盘")
+                                .changed();
+                            ui.text("切换到其他窗口时自动收起历史窗口，后台继续记录。")
                                 .muted()
                                 .text_sm();
+                            if !self.hide_on_blur_status.is_empty() {
+                                ui.text(&self.hide_on_blur_status)
+                                    .text_sm()
+                                    .text_color(theme.warning);
+                            }
                         }
                         SettingsSection::About => {
                             ui.text("关于").text_size(18).font_semibold();
@@ -488,6 +498,9 @@ impl HistoryApp {
         }
         if save_appearance {
             self.apply_appearance(appearance, ui);
+        }
+        if save_hide_on_blur {
+            self.apply_hide_on_blur(hide_on_blur);
         }
         if toggle_autostart {
             self.apply_autostart(autostart);

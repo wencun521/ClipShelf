@@ -33,6 +33,7 @@ const PRIVACY_SETTING: &str = "privacy_ack";
 pub(crate) const APPEARANCE_SETTING: &str = "appearance";
 /// 设置表里保存的窗口固定偏好，值为 `1` 或 `0`。
 pub(crate) const ALWAYS_ON_TOP_SETTING: &str = "always_on_top";
+const HIDE_ON_BLUR_SETTING: &str = "hide_on_blur";
 pub(crate) const DEFAULT_SHORTCUT: &str = "mod-shift-v";
 const SHORTCUT_DESCRIPTION: &str = "唤出 ClipShelf";
 
@@ -199,6 +200,9 @@ pub struct HistoryApp {
     pub(crate) appearance_status: String,
     /// 主窗口是否固定在其他窗口之前，启动时从设置表恢复。
     pub(crate) always_on_top: bool,
+    pub(crate) hide_on_blur: bool,
+    pub(crate) hide_on_blur_status: String,
+    main_window_focused: bool,
     /// 存储设置：当前数据库位置、是否由环境变量固定，以及改动反馈。
     pub(crate) storage_path: String,
     pub(crate) storage_locked: bool,
@@ -268,6 +272,13 @@ impl HistoryApp {
             .flatten()
             .as_deref()
             != Some("1");
+        let hide_on_blur = setup
+            .session
+            .setting(HIDE_ON_BLUR_SETTING)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
         Self {
             session: setup.session,
             events: setup.events,
@@ -287,6 +298,9 @@ impl HistoryApp {
             appearance: setup.appearance,
             appearance_status: String::new(),
             always_on_top: setup.always_on_top,
+            hide_on_blur,
+            hide_on_blur_status: String::new(),
+            main_window_focused: false,
             storage_path: String::new(),
             storage_locked: false,
             storage_status: String::new(),
@@ -660,6 +674,9 @@ impl HistoryApp {
         if !app.windows().contains(&Window::MAIN) {
             return;
         }
+        if !app.is_window_visible(Window::MAIN) {
+            self.main_window_focused = false;
+        }
         let menu = Window::named(TRAY_MENU_WINDOW);
         if app.windows().contains(&menu) {
             app.close_window(menu);
@@ -727,6 +744,7 @@ impl HistoryApp {
         self.capacity_status.clear();
         self.autostart_status.clear();
         self.appearance_status.clear();
+        self.hide_on_blur_status.clear();
         self.storage_status.clear();
         self.storage_path = database::db_path().display().to_string();
         self.storage_locked = database::path_is_overridden();
@@ -923,6 +941,17 @@ impl HistoryApp {
         };
     }
 
+    pub(crate) fn apply_hide_on_blur(&mut self, enabled: bool) {
+        let value = if enabled { "1" } else { "0" };
+        match self.session.set_setting(HIDE_ON_BLUR_SETTING, value) {
+            Ok(()) => {
+                self.hide_on_blur = enabled;
+                self.hide_on_blur_status.clear();
+            }
+            Err(err) => self.hide_on_blur_status = format!("保存失败：{err}"),
+        }
+    }
+
     /// 把主窗口固定在最前或取消固定，并写入设置；保存失败时窗口状态仍然生效。
     pub(crate) fn toggle_always_on_top(&mut self, ui: &mut Ui<'_>) {
         self.always_on_top = !self.always_on_top;
@@ -997,16 +1026,23 @@ impl HistoryApp {
 
 impl App for HistoryApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // 保存对话框属于主窗口；其它窗口不处理它的结果。
-        if ui.window() == Window::MAIN {
-            self.finish_image_save(ui);
-        }
         if ui.window() == Window::named(TRAY_MENU_WINDOW) {
             self.tray_menu(ui);
         } else if ui.window() == Window::named(SETTINGS_WINDOW) {
             self.hovered_row = None;
             self.settings_page(ui);
         } else {
+            let focused = ui.window_focused();
+            let lost_focus = std::mem::replace(&mut self.main_window_focused, focused) && !focused;
+            // 图片保存对话框会临时接管主窗口的焦点。
+            let saving_image = self.pending_image_save.is_some();
+            self.finish_image_save(ui);
+            if self.hide_on_blur && lost_focus && !saving_image {
+                self.keyboard_paste = None;
+                self.dismiss_detail();
+                ui.hide_window();
+                return;
+            }
             self.history(ui);
         }
     }
@@ -1298,6 +1334,62 @@ mod tests {
         assert!(always_on_top_from_setting(Some("1")));
         assert!(!always_on_top_from_setting(Some("0")));
         assert!(!always_on_top_from_setting(None));
+    }
+
+    #[test]
+    fn main_window_hides_on_focus_loss_only_when_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.db");
+        let connection = database::open(&path).unwrap();
+        let (commands, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || database::run(connection, path, receiver));
+        let (_, events) = std::sync::mpsc::channel();
+        let id = "com.local.clipboard-history-focus-test";
+        let cpui_desktop::Acquired::Held(instance) = SingleInstance::acquire(id).unwrap() else {
+            panic!("test instance should be available");
+        };
+        let mut app = HistoryApp::new(Setup {
+            session: Session::new(commands),
+            events,
+            instance,
+            shortcuts: GlobalShortcuts::new(id).unwrap(),
+            shortcut: Shortcut::parse(DEFAULT_SHORTCUT).unwrap(),
+            shortcut_error: None,
+            appearance: Appearance::System,
+            always_on_top: false,
+        });
+        let mut context = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(440.0, 640.0, 1.0).unwrap();
+        let mut hides = |app: &mut HistoryApp, focused| {
+            context.set_window_focused(focused);
+            context.frame(&mut target, app).hide_window
+        };
+
+        assert!(!hides(&mut app, true));
+        assert!(!hides(&mut app, false));
+        app.apply_hide_on_blur(true);
+        assert_eq!(
+            app.session.setting(HIDE_ON_BLUR_SETTING).unwrap().as_deref(),
+            Some("1")
+        );
+        assert!(!hides(&mut app, false));
+        assert!(!hides(&mut app, true));
+        assert!(hides(&mut app, false));
+        assert!(!hides(&mut app, false));
+
+        assert!(!hides(&mut app, true));
+        app.pending_image_save = Some(1);
+        assert!(!hides(&mut app, false));
+        app.pending_image_save = None;
+        assert!(!hides(&mut app, true));
+        assert!(hides(&mut app, false));
+
+        app.apply_hide_on_blur(false);
+        assert!(!hides(&mut app, true));
+        assert!(!hides(&mut app, false));
+
+        drop(app);
+        worker.join().unwrap();
     }
 
     #[test]
