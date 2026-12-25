@@ -58,7 +58,7 @@ name = "tray"
 path = "examples/tray.rs"
 
 [dependencies.cpui]
-version = "0.3.0"
+version = "0.4.3"
 
 [target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))'.dependencies.libc]
 version = "0.2"

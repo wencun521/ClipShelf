@@ -266,6 +266,8 @@ pub struct HistoryApp {
     pending_paste: Option<PendingPaste>,
     /// 窗口固定时的双击粘贴不隐藏面板，等待逻辑按「已隐藏」处理。
     paste_keeps_open: bool,
+    /// 从隐藏/最小化呼出主窗口后，在窗口可见后再触发一次完整 Win32 重绘，避免 GDI 丢弃隐藏帧导致白屏。
+    repaint_after_show: u8,
     hide_requested: bool,
     quitting: bool,
 }
@@ -415,6 +417,7 @@ impl HistoryApp {
             keyboard_paste: None,
             pending_paste: None,
             paste_keeps_open: false,
+            repaint_after_show: 0,
             hide_requested: false,
             quitting: false,
         }
@@ -601,8 +604,9 @@ impl HistoryApp {
         if !app.windows().contains(&Window::MAIN) {
             return;
         }
-        if !app.is_window_visible(Window::MAIN) {
+        if !app.is_window_visible(Window::MAIN) || app.is_window_minimized(Window::MAIN) {
             self.main_window_focused = false;
+            self.repaint_after_show = 2;
         }
         let menu = Window::named(TRAY_MENU_WINDOW);
         if app.windows().contains(&menu) {
@@ -640,7 +644,7 @@ impl HistoryApp {
     }
 
     fn toggle_window(&mut self, app: &mut AppControl<'_>) {
-        if app.is_window_visible(Window::MAIN) {
+        if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
             self.keyboard_paste = None;
             self.dismiss_detail();
             self.cancel_capture();
@@ -1003,14 +1007,22 @@ impl App for HistoryApp {
         } else {
             let focused = ui.window_focused();
             let lost_focus = std::mem::replace(&mut self.main_window_focused, focused) && !focused;
-            // 图片保存对话框会临时接管主窗口的焦点。
+            // 图片保存对话框或设置窗口会临时接管主窗口的焦点。
             let saving_image = self.pending_image_save.is_some();
+            let settings_open = ui.is_window_open(Window::named(SETTINGS_WINDOW));
             self.finish_image_save(ui);
-            if self.hide_on_blur && lost_focus && !saving_image {
+            if self.hide_on_blur && lost_focus && !saving_image && !settings_open {
                 self.keyboard_paste = None;
                 self.dismiss_detail();
                 ui.hide_window();
-                return;
+            }
+            if self.repaint_after_show > 1 {
+                self.repaint_after_show -= 1;
+                ui.request_repaint_after(Duration::from_millis(16));
+            } else if self.repaint_after_show == 1 {
+                self.repaint_after_show = 0;
+                #[cfg(windows)]
+                invalidate_visible_main_window();
             }
             self.history(ui);
         }
@@ -1221,6 +1233,37 @@ fn appearance_label(appearance: Appearance) -> &'static str {
 /// 窗口固定偏好：只有明确保存为 `1` 时才固定在最前。
 pub(crate) fn always_on_top_from_setting(value: Option<&str>) -> bool {
     value == Some("1")
+}
+
+/// 标记当前线程上可见的主窗口需要完整重绘（不擦除背景），
+/// 确保 `ShowWindow` 之后 `softbuffer` 对可见窗口执行一次完整的 `BitBlt`。
+#[cfg(windows)]
+fn invalidate_visible_main_window() {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Graphics::Gdi::InvalidateRect;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, GetWindowTextW, IsWindowVisible,
+    };
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn callback(hwnd: HWND, _: LPARAM) -> BOOL {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut buf = [0u16; 32];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "ClipShelf" {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(callback), LPARAM(0));
+    }
 }
 
 /// 把屏幕物理坐标换算成 CPUI 的逻辑坐标，并把菜单完整放进工作区。
