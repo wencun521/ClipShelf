@@ -169,11 +169,11 @@ cargo run --locked --release
 - 分支推送和拉取请求会在 GitHub Actions 的 Windows 环境运行 `cargo test --locked`。也可以在 Actions 页手动运行 **Windows CI**。
 - 推送 `v主版本.次版本.修订号` 形式的 Git 标签后，**Windows Release** 会先运行测试，再编译 Windows x64 版并将 `clipboard-history.exe` 上传到 GitHub Releases。发布说明优先使用 `docs/releases/<标签>.md`，缺少该文件时由 GitHub 自动生成。
 
-发版前同步更新 `Cargo.toml` 和 `Cargo.lock` 中的应用版本，在 `docs/releases/` 中按「新增」「改进」「修复」撰写本次实际发生的变更，并附上与上一个已发布版本的比较链接。提交后，在该提交上创建并推送版本标签。将下面的 `v0.5.2` 替换为要发布的版本。
+发版前同步更新 `Cargo.toml` 和 `Cargo.lock` 中的应用版本，在 `docs/releases/` 中按「新增」「改进」「修复」撰写本次实际发生的变更，并附上与上一个已发布版本的比较链接。提交后，在该提交上创建并推送版本标签。将下面的 `v0.5.3` 替换为要发布的版本。
 
 ```powershell
-git tag -a v0.5.2 -m "ClipShelf v0.5.2"
-git push origin v0.5.2
+git tag -a v0.5.3 -m "ClipShelf v0.5.3"
+git push origin v0.5.3
 ```
 
 ## 致谢
