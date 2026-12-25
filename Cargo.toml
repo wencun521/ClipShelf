@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
-cpui = "0.3.0"
+cpui = "0.4.3"
 cpui-desktop = "0.3.0"
 png = "0.18"
 tempfile = "3"
