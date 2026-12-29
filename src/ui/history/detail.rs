@@ -3,7 +3,7 @@
 use cpui::{IconName, Key, Ui};
 
 use crate::app::{Action, HistoryApp};
-use crate::domain::ItemKind;
+use crate::domain::{DETAIL_MAX_CHARS, ItemKind};
 
 impl HistoryApp {
     pub(super) fn history_overlays(
@@ -121,6 +121,15 @@ impl HistoryApp {
                                 ui.text("图片数据不可用，请重新复制。").muted();
                             }
                         } else {
+                            if item.truncated {
+                                ui.text(format_args!(
+                                    "内容较长（{}），预览仅展示前 {} 字；点击「复制」将写回完整原文。",
+                                    fmt_byte_size(item.byte_size),
+                                    DETAIL_MAX_CHARS
+                                ))
+                                .muted()
+                                .text_sm();
+                            }
                             ui.text(&item.content)
                                 .w_fill()
                                 .text_size(14.0)
@@ -224,5 +233,17 @@ impl HistoryApp {
                 Err(err) => editor.error = Some(format!("保存失败：{err}")),
             }
         }
+    }
+}
+
+fn fmt_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes as f64 >= KB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
     }
 }

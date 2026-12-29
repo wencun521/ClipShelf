@@ -1,18 +1,26 @@
 //! SQLite 存储线程：进程内唯一写入路径。
 //!
-//! 主线程只通过 `Command` 与这里通信，连接不出线程。
+//! 采用 Schema v8 冷热物理分表：
+//! - 热表 `history_items` 仅存放紧凑元数据、240 字以内预览与小缩略图，彻底消除 B-Tree 溢出页链；
+//! - 冷表 `history_payloads` 存放完整大文本与原图 PNG，仅在写回、另存为或详情截断查询时按主键读取；
+//! - 主线程只通过 `Command` 与这里通信，连接不出线程。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::domain::item::{
+    DetailItem, HistorySummary, LIST_PREVIEW_CHARS, flatten_text_preview, has_image_extension,
+    summarize_files,
+};
 use crate::domain::service::{
     FILES_DOMAIN, IMAGE_DOMAIN, bytes_hash, content_hash, files_content, is_recordable,
 };
-use crate::domain::{HistoryItem, ItemKind};
-use crate::infrastructure::config;
+use crate::domain::{ClipboardCapture, HistoryItem, ItemKind};
+use crate::infrastructure::{config, image};
 
 mod backup;
 pub use backup::PreparedRestore;
@@ -21,12 +29,18 @@ pub const DEFAULT_CAPACITY: i64 = 1_000;
 pub const RETENTION_SETTING: &str = "retention_days";
 pub const RETENTION_OPTIONS: [(i64, &str); 4] =
     [(0, "不限"), (7, "7 天"), (30, "30 天"), (90, "90 天")];
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
+
+/// 单条文本记录允许入库的最大 UTF-8 字节数（32 MB）。
+pub const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
+/// 触发主动 `PRAGMA shrink_memory` 的单次写入字节阈值（256 KB）。
+const SHRINK_THRESHOLD_BYTES: u64 = 256 * 1024;
 
 /// 图片记录或文件预览需要的图片数据。
 pub struct ImagePayload {
-    /// 原图 PNG 字节。
-    pub png: Vec<u8>,
+    /// 原图 PNG 字节；文件记录仅保存缩略图时可为 `None`。
+    pub png: Option<Vec<u8>>,
     /// 列表用的缩略图 PNG 字节。
     pub thumbnail: Vec<u8>,
     pub width: u32,
@@ -36,14 +50,23 @@ pub struct ImagePayload {
 /// 一次入库请求的完整内容。
 pub enum NewItem {
     Text(String),
+    #[cfg(test)]
     Files {
         paths: Vec<String>,
-        /// 文件里有图片时顺带保存的预览，用于列表缩略图与详情。
+        /// 文件里有图片时顺带保存的缩略图预览。
         preview: Option<ImagePayload>,
         /// 路径对应文件的总字节数，目录按 0 计。
         byte_size: u64,
     },
+    #[cfg(test)]
     Image(ImagePayload),
+}
+
+/// 详情抽屉查询结果：文本已在 SQLite 侧按上限截断，原图字节仅用于一次性解码后即丢弃。
+pub struct DetailPayload {
+    pub item: DetailItem,
+    pub image_png: Option<Vec<u8>>,
+    pub thumb_png: Option<Vec<u8>>,
 }
 
 /// 历史列表的筛选范围，`All` 不附加条件。
@@ -58,13 +81,18 @@ pub enum Scope {
 
 impl Scope {
     /// 列表和搜索共用的 WHERE 片段；`All` 返回空串。
-    fn where_clause(self) -> String {
+    fn where_clause(self, alias: &str) -> String {
+        let prefix = if alias.is_empty() {
+            String::new()
+        } else {
+            format!("{alias}.")
+        };
         match self {
             Self::All => String::new(),
-            Self::Images => format!("kind = {}", ItemKind::Image.code()),
-            Self::Files => format!("kind = {}", ItemKind::Files.code()),
-            Self::Favorites => "is_favorite = 1".to_string(),
-            Self::Pinned => "is_pinned = 1".to_string(),
+            Self::Images => format!("{prefix}kind = {}", ItemKind::Image.code()),
+            Self::Files => format!("{prefix}kind = {}", ItemKind::Files.code()),
+            Self::Favorites => format!("{prefix}is_favorite = 1"),
+            Self::Pinned => format!("{prefix}is_pinned = 1"),
         }
     }
 }
@@ -80,8 +108,9 @@ pub struct Stats {
 }
 
 pub enum Command {
-    Upsert {
-        item: NewItem,
+    /// 后台完整处理一次剪贴板捕获（先判排除应用与哈希去重，仅新记录才做 WIC 流式缩略图解码）。
+    Capture {
+        capture: ClipboardCapture,
         source_exe: Option<String>,
         reply: Sender<Reply>,
     },
@@ -100,6 +129,11 @@ pub enum Command {
     },
     Get {
         id: i64,
+        reply: Sender<Reply>,
+    },
+    GetDetail {
+        id: i64,
+        max_chars: usize,
         reply: Sender<Reply>,
     },
     SetPinned {
@@ -175,21 +209,24 @@ pub enum Command {
         target: PathBuf,
         reply: Sender<Reply>,
     },
+    /// 窗口收起到托盘或空闲时主动释放 SQLite 空闲缓存页并推进 WAL 检查点。
+    ShrinkMemory,
     Shutdown,
 }
 
 pub enum Reply {
     Upserted {
-        item: HistoryItem,
+        item: HistorySummary,
         is_new: bool,
         evicted: usize,
     },
     ExcludedSource,
     Items {
-        items: Vec<HistoryItem>,
+        items: Vec<HistorySummary>,
         total: i64,
     },
     Item(Option<HistoryItem>),
+    Detail(Option<DetailPayload>),
     Done {
         affected: usize,
     },
@@ -213,8 +250,26 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     // 读取与写入并存时更稳；返回值为实际生效的 journal mode。
     let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
+    configure_connection_memory(&conn)?;
     migrate(&conn)?;
     Ok(conn)
+}
+
+fn configure_connection_memory(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    // 封顶单连接页缓存为 2 MB，防止读写大文本/大 BLOB 后长期滞留页缓存。
+    conn.pragma_update(None, "cache_size", -2048)?;
+    // 临时表和排序走文件而非内存。
+    conn.pragma_update(None, "temp_store", "FILE")?;
+    // 禁用 mmap，避免随着数据库增长抬高进程工作集。
+    conn.pragma_update(None, "mmap_size", 0)?;
+    // 检查点后将 -wal 文件截断封顶在 4 MB。
+    conn.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
+    Ok(())
+}
+
+pub fn shrink_memory(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
 }
 
 /// 存储线程入口：持有连接，顺序执行命令，直到收到 `Shutdown` 或发送端断开。
@@ -229,16 +284,16 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
     }
     while let Ok(command) = rx.recv() {
         match command {
-            Command::Upsert {
-                item,
+            Command::Capture {
+                capture,
                 source_exe,
                 reply,
             } => {
                 respond(
                     reply,
-                    upsert(
+                    upsert_capture(
                         conn.as_mut().expect("数据库连接"),
-                        item,
+                        capture,
                         source_exe.as_deref(),
                     ),
                 );
@@ -263,6 +318,13 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
             Command::Get { id, reply } => {
                 respond(reply, get(db!(), id).map(Reply::Item));
             }
+            Command::GetDetail {
+                id,
+                max_chars,
+                reply,
+            } => {
+                respond(reply, get_detail(db!(), id, max_chars).map(Reply::Detail));
+            }
             Command::SetPinned { id, pinned, reply } => {
                 respond(
                     reply,
@@ -286,35 +348,33 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                 );
             }
             Command::Delete { id, reply } => {
-                respond(
-                    reply,
-                    delete(db!(), id).map(|affected| Reply::Done { affected }),
-                );
+                let res = delete(db!(), id).map(|affected| Reply::Done { affected });
+                shrink_memory(db!());
+                respond(reply, res);
             }
             Command::Clear {
                 include_pinned,
                 reply,
             } => {
-                respond(
-                    reply,
-                    clear(db!(), include_pinned).map(|affected| Reply::Done { affected }),
-                );
+                let res = clear(db!(), include_pinned).map(|affected| Reply::Done { affected });
+                shrink_memory(db!());
+                respond(reply, res);
             }
             Command::Trim { reply } => {
-                respond(reply, trim(db!()).map(|affected| Reply::Done { affected }));
+                let res = trim(db!()).map(|affected| Reply::Done { affected });
+                shrink_memory(db!());
+                respond(reply, res);
             }
             Command::TrimExpired { reply } => {
-                respond(
-                    reply,
-                    trim_expired(db!()).map(|affected| Reply::Done { affected }),
-                );
+                let res = trim_expired(db!()).map(|affected| Reply::Done { affected });
+                shrink_memory(db!());
+                respond(reply, res);
             }
             Command::SetRetention { days, reply } => {
-                let conn = conn.as_mut().expect("数据库连接");
-                respond(
-                    reply,
-                    set_retention(conn, days).map(|affected| Reply::Done { affected }),
-                );
+                let conn_mut = conn.as_mut().expect("数据库连接");
+                let res = set_retention(conn_mut, days).map(|affected| Reply::Done { affected });
+                shrink_memory(conn_mut);
+                respond(reply, res);
             }
             Command::Count { reply } => {
                 respond(reply, count(db!()).map(Reply::Count));
@@ -345,10 +405,9 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                 );
             }
             Command::ExportBackup { target, reply } => {
-                respond(
-                    reply,
-                    backup::export(db!(), &target).map(|()| Reply::Done { affected: 1 }),
-                );
+                let res = backup::export(db!(), &target).map(|()| Reply::Done { affected: 1 });
+                shrink_memory(db!());
+                respond(reply, res);
             }
             Command::PrepareRestore { source, reply } => {
                 respond(
@@ -357,11 +416,10 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                 );
             }
             Command::RestoreBackup { backup, reply } => {
-                respond(
-                    reply,
-                    backup::restore(backup, &path)
-                        .map(|previous_backup| Reply::Restored { previous_backup }),
-                );
+                let res = backup::restore(backup, &path)
+                    .map(|previous_backup| Reply::Restored { previous_backup });
+                shrink_memory(db!());
+                respond(reply, res);
             }
             Command::MoveDatabase { target, reply } => {
                 let current = conn.take().expect("数据库连接");
@@ -377,11 +435,14 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
                         respond(reply, Err(err));
                     }
                     Err((None, err)) => {
-                        // 新位置与原位置都无法打开：存储线程停止，调用方会收到“存储线程已停止”。
                         respond(reply, Err(err));
                         break;
                     }
                 }
+            }
+            Command::ShrinkMemory => {
+                shrink_memory(db!());
+                let _ = db!().query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
             }
             Command::Shutdown => break,
         }
@@ -389,8 +450,6 @@ pub fn run(conn: Connection, mut path: PathBuf, rx: Receiver<Command>) {
 }
 
 /// 把 `conn` 复制到 `target`，保存位置后在新位置打开；失败时尽量保留原连接。
-///
-/// `save` 负责持久化位置，便于测试替换成不写磁盘的实现。
 fn relocate(
     conn: Connection,
     from: &Path,
@@ -432,7 +491,6 @@ fn relocate(
             Ok(new_conn)
         }
         Err(err) => {
-            // 新库打不开时回到原位置，避免应用失去存储。
             let _ = save(from);
             remove_database_files(target);
             match open(from) {
@@ -480,7 +538,20 @@ fn to_msg(err: rusqlite::Error) -> String {
     err.to_string()
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < 1 {
         conn.execute_batch(
@@ -499,22 +570,42 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                  last_copied_at  INTEGER NOT NULL,
                  copy_count      INTEGER NOT NULL DEFAULT 1 CHECK (copy_count >= 1),
                  is_pinned       INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
-                 is_favorite     INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1))
+                 is_favorite     INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1)),
+                 source_exe      TEXT,
+                 phrase_name     TEXT,
+                 file_count      INTEGER NOT NULL DEFAULT 0,
+                 first_path      TEXT,
+                 can_preview     INTEGER NOT NULL DEFAULT 0 CHECK (can_preview IN (0, 1))
              );
+             CREATE TABLE IF NOT EXISTS history_payloads (
+                 item_id         INTEGER PRIMARY KEY REFERENCES history_items(id) ON DELETE CASCADE,
+                 text_content    TEXT,
+                 image_png       BLOB
+             );
+             CREATE TRIGGER IF NOT EXISTS trg_history_items_delete
+             AFTER DELETE ON history_items
+             BEGIN
+                 DELETE FROM history_payloads WHERE item_id = OLD.id;
+             END;
              CREATE INDEX IF NOT EXISTS idx_history_items_last_copied
                  ON history_items(is_pinned, last_copied_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_history_items_stats
+                 ON history_items(kind, is_pinned, is_favorite);
              CREATE TABLE IF NOT EXISTS settings (
                  key   TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS excluded_apps (
+                 path_key TEXT PRIMARY KEY,
+                 path     TEXT NOT NULL
+             );
              INSERT OR IGNORE INTO settings(key, value) VALUES ('capacity', '1000');
-             PRAGMA user_version = 4;
+             PRAGMA user_version = 8;
              COMMIT;",
         )?;
-        version = 4;
+        return Ok(());
     }
     if version < 2 {
-        // 旧库只存文本：补齐类型与图片列，旧记录按文本处理。
         conn.execute_batch(
             "BEGIN;
              ALTER TABLE history_items ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;
@@ -537,13 +628,13 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         version = 3;
     }
     if version < 4 {
-        // 文件大小用于列表展示；旧记录先记 0，重新复制后更新。
         conn.execute_batch(
             "BEGIN;
              ALTER TABLE history_items ADD COLUMN byte_size INTEGER NOT NULL DEFAULT 0;
              PRAGMA user_version = 4;
              COMMIT;",
         )?;
+        version = 4;
     }
     if version < 5 {
         conn.execute_batch(
@@ -552,6 +643,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              PRAGMA user_version = 5;
              COMMIT;",
         )?;
+        version = 5;
     }
     if version < 6 {
         conn.execute_batch(
@@ -563,8 +655,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              PRAGMA user_version = 6;
              COMMIT;",
         )?;
+        version = 6;
     }
-    if version < SCHEMA_VERSION {
+    if version < 7 {
         conn.execute_batch(
             "BEGIN;
              ALTER TABLE history_items ADD COLUMN phrase_name TEXT;
@@ -572,6 +665,112 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < SCHEMA_VERSION {
+        migrate_to_v8(conn)?;
+    }
+    Ok(())
+}
+
+/// 将旧版单表平滑拆分为冷热双表，并在不把大 BLOB / 超大文本读入 Rust 的前提下回收热表溢出页。
+fn migrate_to_v8(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if !has_column(&tx, "history_items", "file_count")? {
+        tx.execute_batch(
+            "ALTER TABLE history_items ADD COLUMN file_count INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !has_column(&tx, "history_items", "first_path")? {
+        tx.execute_batch("ALTER TABLE history_items ADD COLUMN first_path TEXT;")?;
+    }
+    if !has_column(&tx, "history_items", "can_preview")? {
+        tx.execute_batch(
+            "ALTER TABLE history_items ADD COLUMN can_preview INTEGER NOT NULL DEFAULT 0 CHECK (can_preview IN (0, 1));",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS history_payloads (
+             item_id      INTEGER PRIMARY KEY REFERENCES history_items(id) ON DELETE CASCADE,
+             text_content TEXT,
+             image_png    BLOB
+         );
+         CREATE TRIGGER IF NOT EXISTS trg_history_items_delete
+         AFTER DELETE ON history_items
+         BEGIN
+             DELETE FROM history_payloads WHERE item_id = OLD.id;
+         END;
+         CREATE INDEX IF NOT EXISTS idx_history_items_stats
+             ON history_items(kind, is_pinned, is_favorite);
+
+         -- 纯 SQL 页级搬运：大文本与原图 BLOB 直接写入冷表，不经过 Rust 堆内存。
+         INSERT OR IGNORE INTO history_payloads (item_id, text_content, image_png)
+         SELECT id,
+                CASE WHEN kind IN (0, 2) THEN content ELSE NULL END,
+                image_png
+           FROM history_items
+          WHERE kind IN (0, 2) OR image_png IS NOT NULL;
+
+         -- 图片记录：清空热表原图列并标记可预览。
+         UPDATE history_items
+            SET image_png = NULL,
+                can_preview = 1
+          WHERE kind = 1;",
+    )?;
+
+    // 文本记录：只截取前 512 个字符（足以覆盖 240 对 CRLF）计算紧凑预览，写回热表以释放原溢出页链。
+    let text_heads: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, SUBSTR(content, 1, 512)
+               FROM history_items
+              WHERE kind = 0",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    {
+        let mut update_text =
+            tx.prepare("UPDATE history_items SET content = ?1, image_png = NULL WHERE id = ?2")?;
+        for (id, head) in text_heads {
+            let preview = flatten_text_preview(&head, LIST_PREVIEW_CHARS);
+            update_text.execute(params![preview, id])?;
+        }
+    }
+
+    // 文件记录：提取预览文本、文件数、首路径与可预览标记，并清空热表 image_png。
+    let file_rows: Vec<(i64, String, bool)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, content, image_png IS NOT NULL
+               FROM history_items
+              WHERE kind = 2",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    {
+        let mut update_file = tx.prepare(
+            "UPDATE history_items
+                SET content = ?1,
+                    image_png = NULL,
+                    file_count = ?2,
+                    first_path = ?3,
+                    can_preview = ?4
+              WHERE id = ?5",
+        )?;
+        for (id, raw_paths, had_blob) in file_rows {
+            let meta = summarize_files(&raw_paths, LIST_PREVIEW_CHARS);
+            let can_preview = i64::from(meta.can_preview || had_blob);
+            update_file.execute(params![
+                meta.preview,
+                i64::from(meta.file_count),
+                meta.first_path,
+                can_preview,
+                id,
+            ])?;
+        }
+    }
+
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    shrink_memory(conn);
     Ok(())
 }
 
@@ -599,45 +798,288 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-fn row_to_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
+const SUMMARY_COLUMNS: &str = "h.id, h.kind, h.content, h.thumb_png, h.created_at, \
+    h.last_copied_at, h.copy_count, h.is_pinned, h.is_favorite, h.source_exe, h.phrase_name, \
+    h.file_count, h.first_path, h.can_preview";
+
+fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<HistorySummary> {
+    let thumb: Option<Vec<u8>> = row.get(3)?;
+    #[cfg(not(test))]
+    let _created_at: i64 = row.get(4)?;
+    Ok(HistorySummary {
+        id: row.get(0)?,
+        kind: ItemKind::from_code(row.get(1)?),
+        preview: row.get(2)?,
+        thumbnail: thumb.map(Arc::from),
+        #[cfg(test)]
+        created_at: row.get(4)?,
+        last_copied_at: row.get(5)?,
+        copy_count: row.get(6)?,
+        is_pinned: row.get::<_, i64>(7)? != 0,
+        is_favorite: row.get::<_, i64>(8)? != 0,
+        source_exe: row.get(9)?,
+        phrase_name: row.get(10)?,
+        file_count: row.get::<_, i64>(11)?.max(0) as u32,
+        first_path: row.get(12)?,
+        can_preview: row.get::<_, i64>(13)? != 0,
+    })
+}
+
+fn row_to_full_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
+    let kind = ItemKind::from_code(row.get("kind")?);
+    let hot_content: String = row.get("hot_content")?;
+    let cold_text: Option<String> = row.get("text_content")?;
+    let content = match kind {
+        ItemKind::Image => hot_content,
+        ItemKind::Text | ItemKind::Files => cold_text.unwrap_or(hot_content),
+    };
     Ok(HistoryItem {
         id: row.get("id")?,
-        kind: ItemKind::from_code(row.get("kind")?),
-        content: row.get("content")?,
+        kind,
+        content,
+        #[cfg(test)]
         phrase_name: row.get("phrase_name")?,
+        #[cfg(test)]
         source_exe: row.get("source_exe")?,
         image_width: row.get::<_, i64>("image_width")?.max(0) as u32,
         image_height: row.get::<_, i64>("image_height")?.max(0) as u32,
         thumbnail: row.get("thumb_png")?,
-        image: None,
+        image: row.get("cold_image_png")?,
         created_at: row.get("created_at")?,
         last_copied_at: row.get("last_copied_at")?,
         copy_count: row.get("copy_count")?,
+        #[cfg(test)]
         is_pinned: row.get::<_, i64>("is_pinned")? != 0,
+        #[cfg(test)]
         is_favorite: row.get::<_, i64>("is_favorite")? != 0,
     })
 }
 
-/// 详情行：在列表列的基础上多取原图 PNG。
-fn row_to_full_item(row: &Row<'_>) -> rusqlite::Result<HistoryItem> {
-    let mut item = row_to_item(row)?;
-    item.image = row.get("image_png")?;
-    Ok(item)
+fn is_source_excluded(conn: &Connection, source_exe: Option<&str>) -> Result<bool, String> {
+    let Some(source) = source_exe else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM excluded_apps WHERE path_key = ?1)",
+        [app_path_key(source)],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(to_msg)
 }
 
-/// 列表查询不带原图，避免把大块 BLOB 读进内存。
-const COLUMNS: &str = "id, kind, content, image_width, image_height, thumb_png, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe, phrase_name";
+/// 剪贴板捕获后台直接入库：
+/// 1. 先检查排除应用；
+/// 2. 再计算哈希检查是否重复记录（重复记录只累加计数，完全跳过 WIC 图片解码与磁盘元数据读取！）；
+/// 3. 仅全新记录才按需流式提取缩略图并写入冷热双表。
+fn upsert_capture(
+    conn: &mut Connection,
+    capture: ClipboardCapture,
+    source_exe: Option<&str>,
+) -> Result<Reply, String> {
+    if is_source_excluded(conn, source_exe)? {
+        return Ok(Reply::ExcludedSource);
+    }
+
+    match capture {
+        ClipboardCapture::Text(text) => {
+            if !is_recordable(&text) {
+                return Err("空文本不入库".into());
+            }
+            if text.len() > MAX_TEXT_BYTES {
+                return Err(format!(
+                    "文本超过 {} MB 上限，已跳过记录",
+                    MAX_TEXT_BYTES / (1024 * 1024)
+                ));
+            }
+            upsert(conn, NewItem::Text(text), source_exe)
+        }
+        ClipboardCapture::Files(paths) => {
+            if paths.is_empty() {
+                return Err("空文件列表不入库".into());
+            }
+            let raw_content = files_content(&paths);
+            let hash = bytes_hash(FILES_DOMAIN, raw_content.as_bytes());
+            let byte_size = total_file_size(&paths);
+
+            // 若已有相同文件列表记录，直接走去重更新，跳过磁盘图片 WIC 解码。
+            if find_existing_id(conn, &hash)?.is_some() {
+                return upsert_prepared(
+                    conn,
+                    PreparedRecord::Files {
+                        raw_content,
+                        hash,
+                        preview: None,
+                        byte_size,
+                    },
+                    source_exe,
+                );
+            }
+
+            let preview = paths
+                .iter()
+                .map(Path::new)
+                .find(|path| has_image_extension(path))
+                .and_then(|path| image::prepare_file_thumbnail(path).ok())
+                .map(|thumb| ImagePayload {
+                    // 文件记录不再把整张原图重编码进数据库，仅保存轻量列表缩略图。
+                    png: None,
+                    thumbnail: thumb.thumbnail,
+                    width: thumb.width,
+                    height: thumb.height,
+                });
+
+            upsert_prepared(
+                conn,
+                PreparedRecord::Files {
+                    raw_content,
+                    hash,
+                    preview,
+                    byte_size,
+                },
+                source_exe,
+            )
+        }
+        ClipboardCapture::Image(png) => {
+            if png.is_empty() {
+                return Err("空图片不入库".into());
+            }
+            let hash = bytes_hash(IMAGE_DOMAIN, &png);
+            let byte_size = png.len() as u64;
+            if find_existing_id(conn, &hash)?.is_some() {
+                return update_existing_only(conn, &hash, byte_size, source_exe);
+            }
+            let prepared = image::prepare(png)?;
+            upsert_prepared(
+                conn,
+                PreparedRecord::Image {
+                    hash,
+                    payload: ImagePayload {
+                        png: Some(prepared.png),
+                        thumbnail: prepared.thumbnail,
+                        width: prepared.width,
+                        height: prepared.height,
+                    },
+                    byte_size,
+                },
+                source_exe,
+            )
+        }
+        ClipboardCapture::PreparedImage {
+            png,
+            thumbnail,
+            width,
+            height,
+        } => {
+            if png.is_empty() {
+                return Err("空图片不入库".into());
+            }
+            let hash = bytes_hash(IMAGE_DOMAIN, &png);
+            let byte_size = png.len() as u64;
+            if find_existing_id(conn, &hash)?.is_some() {
+                return update_existing_only(conn, &hash, byte_size, source_exe);
+            }
+            upsert_prepared(
+                conn,
+                PreparedRecord::Image {
+                    hash,
+                    payload: ImagePayload {
+                        png: Some(png),
+                        thumbnail,
+                        width,
+                        height,
+                    },
+                    byte_size,
+                },
+                source_exe,
+            )
+        }
+    }
+}
+
+enum PreparedRecord {
+    Text {
+        text: String,
+        hash: String,
+        byte_size: u64,
+    },
+    Files {
+        raw_content: String,
+        hash: String,
+        preview: Option<ImagePayload>,
+        byte_size: u64,
+    },
+    Image {
+        hash: String,
+        payload: ImagePayload,
+        byte_size: u64,
+    },
+}
+
+fn find_existing_id(conn: &Connection, hash: &str) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT id FROM history_items WHERE content_hash = ?1",
+        params![hash],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(to_msg)
+}
+
+fn update_existing_only(
+    conn: &mut Connection,
+    hash: &str,
+    byte_size: u64,
+    source_exe: Option<&str>,
+) -> Result<Reply, String> {
+    let timestamp = now();
+    let tx = conn.transaction().map_err(to_msg)?;
+    if is_source_excluded(&tx, source_exe)? {
+        return Ok(Reply::ExcludedSource);
+    }
+    let Some(id) = find_existing_id(&tx, hash)? else {
+        return Err("记录在并发更新中丢失".into());
+    };
+    tx.execute(
+        "UPDATE history_items
+            SET last_copied_at = ?1, copy_count = copy_count + 1, byte_size = ?3, source_exe = ?4
+          WHERE id = ?2",
+        params![timestamp, id, byte_size as i64, source_exe],
+    )
+    .map_err(to_msg)?;
+    let evicted = trim(&tx)?;
+    let item = load_summary(&tx, id)?;
+    tx.commit().map_err(to_msg)?;
+    if evicted > 0 {
+        shrink_memory(conn);
+    }
+    Ok(Reply::Upserted {
+        item,
+        is_new: false,
+        evicted,
+    })
+}
 
 fn upsert(conn: &mut Connection, item: NewItem, source_exe: Option<&str>) -> Result<Reply, String> {
-    let (kind, content, hash, image, byte_size) = match item {
+    let record = match item {
         NewItem::Text(text) => {
             if !is_recordable(&text) {
                 return Err("空文本不入库".into());
             }
+            if text.len() > MAX_TEXT_BYTES {
+                return Err(format!(
+                    "文本超过 {} MB 上限，已跳过记录",
+                    MAX_TEXT_BYTES / (1024 * 1024)
+                ));
+            }
             let hash = content_hash(&text);
             let byte_size = text.len() as u64;
-            (ItemKind::Text, text, hash, None, byte_size)
+            PreparedRecord::Text {
+                text,
+                hash,
+                byte_size,
+            }
         }
+        #[cfg(test)]
         NewItem::Files {
             paths,
             preview,
@@ -646,42 +1088,54 @@ fn upsert(conn: &mut Connection, item: NewItem, source_exe: Option<&str>) -> Res
             if paths.is_empty() {
                 return Err("空文件列表不入库".into());
             }
-            let content = files_content(&paths);
-            let hash = bytes_hash(FILES_DOMAIN, content.as_bytes());
-            (ItemKind::Files, content, hash, preview, byte_size)
+            let raw_content = files_content(&paths);
+            let hash = bytes_hash(FILES_DOMAIN, raw_content.as_bytes());
+            PreparedRecord::Files {
+                raw_content,
+                hash,
+                preview,
+                byte_size,
+            }
         }
+        #[cfg(test)]
         NewItem::Image(payload) => {
-            let hash = bytes_hash(IMAGE_DOMAIN, &payload.png);
-            let byte_size = payload.png.len() as u64;
-            // 正文只用于检索（例如搜索「图片」），写回时使用原图。
-            let content = format!("图片 {} × {}", payload.width, payload.height);
-            (ItemKind::Image, content, hash, Some(payload), byte_size)
+            let png_ref = payload.png.as_deref().ok_or("图片原图数据不能为空")?;
+            let hash = bytes_hash(IMAGE_DOMAIN, png_ref);
+            let byte_size = png_ref.len() as u64;
+            PreparedRecord::Image {
+                hash,
+                payload,
+                byte_size,
+            }
         }
     };
+    upsert_prepared(conn, record, source_exe)
+}
+
+fn upsert_prepared(
+    conn: &mut Connection,
+    record: PreparedRecord,
+    source_exe: Option<&str>,
+) -> Result<Reply, String> {
     let timestamp = now();
     let tx = conn.transaction().map_err(to_msg)?;
-    if let Some(source) = source_exe {
-        let excluded = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM excluded_apps WHERE path_key = ?1)",
-                [app_path_key(source)],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(to_msg)?;
-        if excluded {
-            return Ok(Reply::ExcludedSource);
-        }
+    if is_source_excluded(&tx, source_exe)? {
+        return Ok(Reply::ExcludedSource);
     }
 
-    let existing: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM history_items WHERE content_hash = ?1",
-            params![hash],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(to_msg)?;
+    let (hash_ref, byte_size) = match &record {
+        PreparedRecord::Text {
+            hash, byte_size, ..
+        }
+        | PreparedRecord::Files {
+            hash, byte_size, ..
+        }
+        | PreparedRecord::Image {
+            hash, byte_size, ..
+        } => (hash.as_str(), *byte_size),
+    };
 
+    let existing = find_existing_id(&tx, hash_ref)?;
     let (id, is_new) = match existing {
         Some(id) => {
             tx.execute(
@@ -694,48 +1148,128 @@ fn upsert(conn: &mut Connection, item: NewItem, source_exe: Option<&str>) -> Res
             (id, false)
         }
         None => {
-            let (png, thumbnail, width, height) = match image {
-                Some(payload) => (
-                    Some(payload.png),
-                    Some(payload.thumbnail),
-                    i64::from(payload.width),
-                    i64::from(payload.height),
-                ),
-                None => (None, None, 0, 0),
+            let (
+                kind,
+                hash,
+                hot_preview,
+                cold_text,
+                cold_png,
+                thumbnail,
+                width,
+                height,
+                file_count,
+                first_path,
+                can_preview,
+            ) = match record {
+                PreparedRecord::Text { text, hash, .. } => {
+                    let preview = flatten_text_preview(&text, LIST_PREVIEW_CHARS);
+                    (
+                        ItemKind::Text,
+                        hash,
+                        preview,
+                        Some(text),
+                        None,
+                        None,
+                        0i64,
+                        0i64,
+                        0i64,
+                        None,
+                        false,
+                    )
+                }
+                PreparedRecord::Files {
+                    raw_content,
+                    hash,
+                    preview,
+                    ..
+                } => {
+                    let meta = summarize_files(&raw_content, LIST_PREVIEW_CHARS);
+                    let (png, thumb, w, h) = match preview {
+                        Some(p) => (
+                            p.png,
+                            Some(p.thumbnail),
+                            i64::from(p.width),
+                            i64::from(p.height),
+                        ),
+                        None => (None, None, 0, 0),
+                    };
+                    let can_preview = meta.can_preview || png.is_some();
+                    (
+                        ItemKind::Files,
+                        hash,
+                        meta.preview,
+                        Some(raw_content),
+                        png,
+                        thumb,
+                        w,
+                        h,
+                        i64::from(meta.file_count),
+                        meta.first_path,
+                        can_preview,
+                    )
+                }
+                PreparedRecord::Image { hash, payload, .. } => {
+                    let preview = format!("图片 {} × {}", payload.width, payload.height);
+                    (
+                        ItemKind::Image,
+                        hash,
+                        preview,
+                        None,
+                        payload.png,
+                        Some(payload.thumbnail),
+                        i64::from(payload.width),
+                        i64::from(payload.height),
+                        0i64,
+                        None,
+                        true,
+                    )
+                }
             };
+
             tx.execute(
                 "INSERT INTO history_items
                     (kind, content, content_hash, image_png, thumb_png, image_width,
                      image_height, byte_size, created_at, last_copied_at, copy_count, is_pinned,
-                     source_exe)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 1, 0, ?10)",
+                     source_exe, file_count, first_path, can_preview)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?8, 1, 0, ?9, ?10, ?11, ?12)",
                 params![
                     kind.code(),
-                    content,
+                    hot_preview,
                     hash,
-                    png,
                     thumbnail,
                     width,
                     height,
                     byte_size as i64,
                     timestamp,
                     source_exe,
+                    file_count,
+                    first_path,
+                    i64::from(can_preview),
                 ],
             )
             .map_err(to_msg)?;
-            (tx.last_insert_rowid(), true)
+            let id = tx.last_insert_rowid();
+
+            if cold_text.is_some() || cold_png.is_some() {
+                tx.execute(
+                    "INSERT INTO history_payloads (item_id, text_content, image_png)
+                     VALUES (?1, ?2, ?3)",
+                    params![id, cold_text, cold_png],
+                )
+                .map_err(to_msg)?;
+            }
+            (id, true)
         }
     };
 
     let evicted = trim(&tx)?;
-    let item = tx
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM history_items WHERE id = ?1"),
-            params![id],
-            row_to_item,
-        )
-        .map_err(to_msg)?;
+    let item = load_summary(&tx, id)?;
     tx.commit().map_err(to_msg)?;
+
+    if (is_new && byte_size >= SHRINK_THRESHOLD_BYTES) || evicted > 0 {
+        shrink_memory(conn);
+    }
+
     Ok(Reply::Upserted {
         item,
         is_new,
@@ -743,7 +1277,27 @@ fn upsert(conn: &mut Connection, item: NewItem, source_exe: Option<&str>) -> Res
     })
 }
 
+fn load_summary(conn: &Connection, id: i64) -> Result<HistorySummary, String> {
+    conn.query_row(
+        &format!("SELECT {SUMMARY_COLUMNS} FROM history_items h WHERE h.id = ?1"),
+        params![id],
+        row_to_summary,
+    )
+    .map_err(to_msg)
+}
+
+/// 文件记录的总字节数；目录本身按 0 计，不递归统计内容。
+fn total_file_size(paths: &[String]) -> u64 {
+    paths
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
 /// 只清理最旧的非置顶、非收藏记录；置顶和收藏永不参与清理。
+/// 冷表 `history_payloads` 由级联外键与删除触发器同步清理。
 fn trim(conn: &Connection) -> Result<usize, String> {
     let expired = trim_expired(conn)?;
     let capacity: i64 = conn
@@ -802,7 +1356,7 @@ fn set_retention(conn: &mut Connection, days: i64) -> Result<usize, String> {
 }
 
 fn list(conn: &Connection, offset: u32, limit: u32, scope: Scope) -> Result<Reply, String> {
-    let filter = scope.where_clause();
+    let filter = scope.where_clause("h");
     let where_sql = if filter.is_empty() {
         String::new()
     } else {
@@ -810,21 +1364,21 @@ fn list(conn: &Connection, offset: u32, limit: u32, scope: Scope) -> Result<Repl
     };
     let total: i64 = conn
         .query_row(
-            &format!("SELECT COUNT(*) FROM history_items {where_sql}"),
+            &format!("SELECT COUNT(*) FROM history_items h {where_sql}"),
             [],
             |row| row.get(0),
         )
         .map_err(to_msg)?;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {COLUMNS} FROM history_items
+            "SELECT {SUMMARY_COLUMNS} FROM history_items h
               {where_sql}
-              ORDER BY is_pinned DESC, last_copied_at DESC, id DESC
+              ORDER BY h.is_pinned DESC, h.last_copied_at DESC, h.id DESC
               LIMIT ?1 OFFSET ?2"
         ))
         .map_err(to_msg)?;
     let rows = stmt
-        .query_map(params![limit, offset], row_to_item)
+        .query_map(params![limit, offset], row_to_summary)
         .map_err(to_msg)?;
     let items = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(to_msg)?;
     Ok(Reply::Items { items, total })
@@ -852,31 +1406,36 @@ fn search(
     scope: Scope,
 ) -> Result<Reply, String> {
     let pattern = like_pattern(query);
-    let filter = scope.where_clause();
+    let filter = scope.where_clause("h");
     let scope_filter = if filter.is_empty() {
         String::new()
     } else {
         format!("AND {filter}")
     };
-    let matches =
-        format!("(content LIKE ?1 ESCAPE '\\' OR phrase_name LIKE ?1 ESCAPE '\\') {scope_filter}");
+    // 优先在热表匹配备注或图片尺寸；文本与文件路径通过 EXISTS 在冷表中匹配，但绝不把冷表大正文拉进结果集。
+    let matches = format!(
+        "(h.phrase_name LIKE ?1 ESCAPE '\\' \
+          OR (h.kind = 1 AND h.content LIKE ?1 ESCAPE '\\') \
+          OR EXISTS (SELECT 1 FROM history_payloads p WHERE p.item_id = h.id AND p.text_content LIKE ?1 ESCAPE '\\')) \
+         {scope_filter}"
+    );
     let total: i64 = conn
         .query_row(
-            &format!("SELECT COUNT(*) FROM history_items WHERE {matches}"),
+            &format!("SELECT COUNT(*) FROM history_items h WHERE {matches}"),
             params![pattern],
             |row| row.get(0),
         )
         .map_err(to_msg)?;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {COLUMNS} FROM history_items
+            "SELECT {SUMMARY_COLUMNS} FROM history_items h
               WHERE {matches}
-              ORDER BY is_pinned DESC, last_copied_at DESC, id DESC
+              ORDER BY h.is_pinned DESC, h.last_copied_at DESC, h.id DESC
               LIMIT ?2 OFFSET ?3"
         ))
         .map_err(to_msg)?;
     let rows = stmt
-        .query_map(params![pattern, limit, offset], row_to_item)
+        .query_map(params![pattern, limit, offset], row_to_summary)
         .map_err(to_msg)?;
     let items = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(to_msg)?;
     Ok(Reply::Items { items, total })
@@ -884,6 +1443,76 @@ fn search(
 
 fn get(conn: &Connection, id: i64) -> Result<Option<HistoryItem>, String> {
     load(conn, id).map_err(to_msg)
+}
+
+/// 读取详情抽屉所需内容：
+/// 通过 `SUBSTR(p.text_content, 1, max_chars + 1)` 仅读取头部溢出页，不触发全文 `LENGTH()` 扫描。
+pub fn get_detail(
+    conn: &Connection,
+    id: i64,
+    max_chars: usize,
+) -> Result<Option<DetailPayload>, String> {
+    let max_chars = max_chars.max(1);
+    let fetch_chars = (max_chars.saturating_add(1)) as i64;
+    let row = conn
+        .query_row(
+            "SELECT h.id, h.kind, h.content, h.image_width, h.image_height, h.byte_size,
+                    h.phrase_name, h.source_exe, h.thumb_png,
+                    SUBSTR(p.text_content, 1, ?2),
+                    p.image_png
+               FROM history_items h
+               LEFT JOIN history_payloads p ON p.item_id = h.id
+              WHERE h.id = ?1",
+            params![id, fetch_chars],
+            |row| {
+                let kind = ItemKind::from_code(row.get(1)?);
+                let hot_content: String = row.get(2)?;
+                let image_width = row.get::<_, i64>(3)?.max(0) as u32;
+                let image_height = row.get::<_, i64>(4)?.max(0) as u32;
+                let byte_size = row.get::<_, i64>(5)?.max(0) as u64;
+                let phrase_name: Option<String> = row.get(6)?;
+                let source_exe: Option<String> = row.get(7)?;
+                let thumb_png: Option<Vec<u8>> = row.get(8)?;
+                let cold_head: Option<String> = row.get(9)?;
+                let image_png: Option<Vec<u8>> = row.get(10)?;
+
+                let raw = match kind {
+                    ItemKind::Image => hot_content,
+                    ItemKind::Text | ItemKind::Files => cold_head.unwrap_or(hot_content),
+                };
+                let (content, truncated) = match nth_char_boundary(&raw, max_chars) {
+                    Some(idx) => (raw[..idx].to_string(), true),
+                    None => (raw, false),
+                };
+
+                Ok(DetailPayload {
+                    item: DetailItem {
+                        id: row.get(0)?,
+                        kind,
+                        content,
+                        truncated,
+                        byte_size,
+                        phrase_name,
+                        source_exe,
+                        image_width,
+                        image_height,
+                    },
+                    image_png,
+                    thumb_png,
+                })
+            },
+        )
+        .optional()
+        .map_err(to_msg)?;
+
+    if row.as_ref().is_some_and(|d| d.image_png.is_some()) {
+        shrink_memory(conn);
+    }
+    Ok(row)
+}
+
+fn nth_char_boundary(text: &str, max_chars: usize) -> Option<usize> {
+    text.char_indices().nth(max_chars).map(|(idx, _)| idx)
 }
 
 fn set_pinned(conn: &Connection, id: i64, pinned: bool) -> Result<usize, String> {
@@ -932,6 +1561,7 @@ fn count(conn: &Connection) -> Result<i64, String> {
 }
 
 fn counts(conn: &Connection) -> Result<Stats, String> {
+    // 命中覆盖索引 idx_history_items_stats(kind, is_pinned, is_favorite)，零表页与溢出页扫描。
     conn.query_row(
         "SELECT COUNT(*),
                 COALESCE(SUM(is_pinned), 0),
@@ -1004,14 +1634,28 @@ fn excluded_apps(conn: &Connection) -> Result<Vec<String>, String> {
         .map_err(to_msg)
 }
 
-/// 只读查询，供自检在重开数据库后验证持久化。
+/// 单条完整查询（冷热表联查），供写回剪贴板、另存为、外部预览和自检使用。
 pub fn load(conn: &Connection, id: i64) -> rusqlite::Result<Option<HistoryItem>> {
-    conn.query_row(
-        &format!("SELECT {COLUMNS}, image_png FROM history_items WHERE id = ?1"),
-        params![id],
-        row_to_full_item,
-    )
-    .optional()
+    let item = conn
+        .query_row(
+            "SELECT h.id, h.kind, h.content AS hot_content, h.image_width, h.image_height,
+                    h.thumb_png, h.created_at, h.last_copied_at, h.copy_count, h.is_pinned,
+                    h.is_favorite, h.source_exe, h.phrase_name,
+                    p.text_content, p.image_png AS cold_image_png
+               FROM history_items h
+               LEFT JOIN history_payloads p ON p.item_id = h.id
+              WHERE h.id = ?1",
+            params![id],
+            row_to_full_item,
+        )
+        .optional()?;
+    if item
+        .as_ref()
+        .is_some_and(|i| i.content.len() >= SHRINK_THRESHOLD_BYTES as usize || i.image.is_some())
+    {
+        shrink_memory(conn);
+    }
+    Ok(item)
 }
 
 #[cfg(test)]

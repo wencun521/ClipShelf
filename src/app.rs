@@ -1,6 +1,8 @@
 //! CPUI 应用：历史窗口、托盘、全局快捷键、单实例，以及剪贴板事件汇入。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -10,7 +12,7 @@ use cpui_desktop::{
     TrayEvent,
 };
 
-use crate::domain::{HistoryItem, ItemKind};
+use crate::domain::{DetailItem, HistorySummary, ItemKind};
 use crate::event::AppEvent;
 use crate::infrastructure::database::{self, PreparedRestore, Reply, Scope, Stats};
 use crate::infrastructure::windows::autostart;
@@ -94,7 +96,49 @@ pub(crate) enum SettingsSection {
 
 const PAGE_SIZE: u32 = 50;
 
-/// 列表行的展示快照，只在数据变化时重建，界面每帧直接读取。
+/// 可见列表行的缩略图位图 LRU 容量（每张最大约 88 KB RGBA，总上限 < 4.2 MB）。
+const THUMB_CACHE_CAPACITY: usize = 48;
+
+/// 按需解码并有界缓存列表可见行的缩略图位图，翻页加载更多记录也不会无界膨胀。
+#[derive(Default)]
+pub(crate) struct ThumbnailCache {
+    entries: VecDeque<((i64, i64), Option<Bitmap>)>,
+}
+
+impl ThumbnailCache {
+    pub(crate) fn get_or_decode(
+        &mut self,
+        id: i64,
+        last_copied_at: i64,
+        png: Option<&[u8]>,
+    ) -> Option<&Bitmap> {
+        let png = png?;
+        let key = (id, last_copied_at);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let entry = self.entries.remove(pos).unwrap();
+            self.entries.push_back(entry);
+            return self.entries.back().and_then(|(_, bmp)| bmp.as_ref());
+        }
+        let decoded = Bitmap::from_png(png).ok();
+        if self.entries.len() >= THUMB_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, decoded));
+        self.entries.back().and_then(|(_, bmp)| bmp.as_ref())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// 列表行的轻量展示快照：只持有 <=240 字预览和压缩态小缩略图，绝不驻留完整正文或批量解码位图。
 pub(crate) struct RowView {
     pub(crate) id: i64,
     pub(crate) kind: ItemKind,
@@ -105,25 +149,25 @@ pub(crate) struct RowView {
     pub(crate) icon: (cpui::IconName, Option<cpui::Color>),
     pub(crate) type_label: &'static str,
     pub(crate) time: String,
+    pub(crate) last_copied_at: i64,
     pub(crate) pinned: bool,
     pub(crate) favorite: bool,
-    /// 图片记录的缩略图，构建行时解码一次。
-    pub(crate) thumbnail: Option<Bitmap>,
+    /// 压缩态缩略图 PNG，滚动到可见行时由 `ThumbnailCache` 按需解码。
+    pub(crate) thumbnail_png: Option<Arc<[u8]>>,
     /// 文件记录的第一个路径，用于按需读取 Windows 文件图标。
     file_path: Option<String>,
 }
 
 impl RowView {
-    fn from_item(item: &HistoryItem) -> Self {
+    fn from_summary(item: HistorySummary) -> Self {
         let preview = match item.kind {
             ItemKind::Image => "缩略图不可用".into(),
-            _ => item.preview(240),
+            _ => item.preview,
         };
-        let file_paths = item.file_paths();
-        let file_path = file_paths.first().map(|path| (*path).to_string());
+        let file_path = item.first_path;
         let (icon, tint) = match item.kind {
             ItemKind::Image => (IconName::Image, None),
-            ItemKind::Files if file_paths.len() > 1 => (IconName::Files, None),
+            ItemKind::Files if item.file_count > 1 => (IconName::Files, None),
             ItemKind::Files => (
                 crate::ui::content_icon::file_icon(file_path.as_deref().unwrap_or("")),
                 None,
@@ -131,7 +175,6 @@ impl RowView {
             ItemKind::Text => crate::ui::content_icon::classify(&preview),
         };
         let time = fmt_absolute_time(item.last_copied_at);
-        let can_preview = preview::available(item);
         let type_label = match item.kind {
             ItemKind::Text => crate::ui::content_icon::label(icon),
             ItemKind::Image => "图片",
@@ -143,17 +186,15 @@ impl RowView {
             kind: item.kind,
             icon: (icon, tint),
             preview,
-            phrase_name: item.phrase_name.clone(),
-            source_exe: item.source_exe.clone(),
-            can_preview,
+            phrase_name: item.phrase_name,
+            source_exe: item.source_exe,
+            can_preview: item.can_preview,
             type_label,
             time,
+            last_copied_at: item.last_copied_at,
             pinned: item.is_pinned,
             favorite: item.is_favorite,
-            thumbnail: item
-                .thumbnail
-                .as_deref()
-                .and_then(|png| Bitmap::from_png(png).ok()),
+            thumbnail_png: item.thumbnail,
             file_path,
         }
     }
@@ -236,8 +277,8 @@ pub struct HistoryApp {
     pub(crate) quit_pending: bool,
     waker: Option<Waker>,
     pub(crate) query: String,
-    pub(crate) items: Vec<HistoryItem>,
     pub(crate) rows: Vec<RowView>,
+    pub(crate) thumb_cache: ThumbnailCache,
     pub(crate) total: i64,
     pub(crate) stats: Stats,
     pub(crate) filter: Filter,
@@ -249,9 +290,9 @@ pub struct HistoryApp {
     pub(crate) timed_pause_status: String,
     pause_timer: Option<BackgroundDeadline>,
     resumed_at: Option<Instant>,
-    pub(crate) detail_item: Option<HistoryItem>,
+    pub(crate) detail_item: Option<DetailItem>,
     pub(crate) note_editor: Option<NoteEditor>,
-    /// 图片记录详情里的大图，打开详情时解码一次。
+    /// 图片记录详情里按视口上限缩放解码后的位图。
     pub(crate) detail_bitmap: Option<Bitmap>,
     previews: preview::PreviewFiles,
     pub(crate) detail_open: bool,
@@ -391,8 +432,8 @@ impl HistoryApp {
             quit_pending: false,
             waker: None,
             query: String::new(),
-            items: Vec::new(),
             rows: Vec::new(),
+            thumb_cache: ThumbnailCache::default(),
             total: 0,
             stats: Stats::default(),
             filter: Filter::All,
@@ -423,7 +464,7 @@ impl HistoryApp {
         }
     }
 
-    /// 从存储线程重新取第一页记录；查询为空时按时间倒序。
+    /// 从存储线程取第一页热表摘要；查询为空时按时间倒序。
     pub fn refresh(&mut self) {
         let scope = self.filter.scope();
         let reply = if self.query.trim().is_empty() {
@@ -433,11 +474,10 @@ impl HistoryApp {
         };
         match reply {
             Ok((items, total)) => {
-                self.rows = items.iter().map(RowView::from_item).collect();
-                self.items = items;
+                self.rows = items.into_iter().map(RowView::from_summary).collect();
                 self.total = total;
-                if self.selected >= self.items.len() {
-                    self.selected = self.items.len().saturating_sub(1);
+                if self.selected >= self.rows.len() {
+                    self.selected = self.rows.len().saturating_sub(1);
                 }
             }
             Err(err) => self.status = format!("读取失败：{err}"),
@@ -449,12 +489,12 @@ impl HistoryApp {
         self.dirty = false;
     }
 
-    /// 在现有列表后面追加一页。
+    /// 在现有列表后面追加一页热表摘要。
     pub(crate) fn load_more(&mut self) {
-        if self.items.len() as i64 >= self.total {
+        if self.rows.len() as i64 >= self.total {
             return;
         }
-        let offset = self.items.len() as u32;
+        let offset = self.rows.len() as u32;
         let scope = self.filter.scope();
         let reply = if self.query.trim().is_empty() {
             self.session.list(offset, PAGE_SIZE, scope)
@@ -464,29 +504,25 @@ impl HistoryApp {
         };
         match reply {
             Ok((items, total)) => {
-                self.rows.extend(items.iter().map(RowView::from_item));
-                self.items.extend(items);
+                self.rows
+                    .extend(items.into_iter().map(RowView::from_summary));
                 self.total = total;
             }
             Err(err) => self.status = format!("加载失败：{err}"),
         }
     }
 
-    /// 打开详情；记录已被删除时不打开。元信息在打开时算一次，避免每帧扫描全文。
-    /// 图片记录同时取回原图并解码成位图。
+    /// 打开详情：大文本在 SQLite 侧截断，图片通过 WIC 按视口上限缩放解码，不驻留原始大 PNG。
     pub(crate) fn open_detail(&mut self, id: i64) -> bool {
-        let item = match self.session.get(id) {
-            Ok(Some(item)) => item,
+        let (item, bitmap) = match self.session.get_detail(id) {
+            Ok(Some(pair)) => pair,
             Ok(None) => return false,
             Err(err) => {
                 self.status = format!("读取失败：{err}");
                 return false;
             }
         };
-        self.detail_bitmap = item
-            .image
-            .as_deref()
-            .and_then(|png| Bitmap::from_png(png).ok());
+        self.detail_bitmap = bitmap;
         self.detail_item = Some(item);
         self.detail_open = true;
         true
@@ -612,7 +648,7 @@ impl HistoryApp {
         if app.windows().contains(&menu) {
             app.close_window(menu);
         }
-        // 每次呼出都刷新相对时间和最新记录。
+        // 每次呼出都即时加载第一页最新热表摘要，确保从托盘休眠唤醒的首帧无闪烁。
         self.paste_target = Target::capture();
         self.keyboard_paste = None;
         self.pending_paste = None;
@@ -620,7 +656,7 @@ impl HistoryApp {
         self.menu_row_id = None;
         self.hovered_row = None;
         self.focus_search_pending = true;
-        self.dirty = true;
+        self.refresh();
         app.show_window(Window::MAIN);
         app.focus_window(Window::MAIN);
     }
@@ -645,9 +681,7 @@ impl HistoryApp {
 
     fn toggle_window(&mut self, app: &mut AppControl<'_>) {
         if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
-            self.keyboard_paste = None;
-            self.dismiss_detail();
-            self.cancel_capture();
+            self.enter_hibernation();
             app.hide_window(Window::MAIN);
         } else {
             self.show_window(app);
@@ -660,6 +694,21 @@ impl HistoryApp {
         self.detail_item = None;
         self.note_editor = None;
         self.detail_bitmap = None;
+    }
+
+    /// 进入托盘休眠态：清空主窗口列表快照、缩略图 LRU、系统图标缓存，并通知存储线程收缩内存。
+    pub(crate) fn enter_hibernation(&mut self) {
+        self.keyboard_paste = None;
+        self.menu_row_id = None;
+        self.hovered_row = None;
+        self.dismiss_detail();
+        self.cancel_capture();
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+        self.thumb_cache.clear();
+        shell_icon::clear_cache();
+        self.session.shrink_memory();
+        self.dirty = true;
     }
 
     pub(crate) fn hide_to_tray(&mut self) {
@@ -1012,8 +1061,7 @@ impl App for HistoryApp {
             let settings_open = ui.is_window_open(Window::named(SETTINGS_WINDOW));
             self.finish_image_save(ui);
             if self.hide_on_blur && lost_focus && !saving_image && !settings_open {
-                self.keyboard_paste = None;
-                self.dismiss_detail();
+                self.enter_hibernation();
                 ui.hide_window();
             }
             if self.repaint_after_show > 1 {
@@ -1125,14 +1173,15 @@ impl App for HistoryApp {
                     if self.session.is_internal_write(seq, &content) {
                         continue;
                     }
-                    match self.session.upsert(&content, source_exe) {
+                    let kind_label = content.label();
+                    match self.session.upsert(content, source_exe) {
                         Ok(Reply::Upserted {
                             item,
                             is_new,
                             evicted,
                         }) => {
                             self.status = if is_new {
-                                format!("新记录 #{}（{}）", item.id, content.label())
+                                format!("新记录 #{}（{}）", item.id, kind_label)
                             } else {
                                 format!("#{} 更新为 {}×", item.id, item.copy_count)
                             };
@@ -1175,14 +1224,24 @@ impl App for HistoryApp {
                 Err(reason) => reason.into(),
             };
         }
+        let main_visible =
+            app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN);
+        let settings_open = app.windows().contains(&Window::named(SETTINGS_WINDOW));
         if self.dirty {
-            self.refresh();
+            if main_visible {
+                self.refresh();
+            } else if settings_open {
+                // 主窗口隐藏而设置窗口打开时，只更新轻量计数统计，不拉取列表行与缩略图。
+                if let Ok(stats) = self.session.counts() {
+                    self.stats = stats;
+                }
+                self.dirty = false;
+            }
         }
 
         if self.hide_requested {
             self.hide_requested = false;
-            self.dismiss_detail();
-            self.cancel_capture();
+            self.enter_hibernation();
             app.hide_window(Window::MAIN);
         }
 

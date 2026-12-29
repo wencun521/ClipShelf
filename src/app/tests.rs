@@ -113,7 +113,7 @@ fn ordinary_text_notes_can_be_edited_from_the_menu_and_detail() {
 
         app.acknowledge_privacy();
         app.session
-            .upsert(&ClipboardCapture::Text("原始正文".into()), None)
+            .upsert(ClipboardCapture::Text("原始正文".into()), None)
             .unwrap();
         app.refresh();
 
@@ -172,7 +172,7 @@ fn ordinary_text_notes_can_be_edited_from_the_menu_and_detail() {
         context.input.text.push_str("收货");
         context.frame(&mut target, app);
         assert_eq!(app.total, 1);
-        assert_eq!(app.items[0].content, "原始正文");
+        assert_eq!(app.rows[0].preview, "原始正文");
     });
 }
 
@@ -184,7 +184,7 @@ fn image_and_file_details_support_notes_and_actions_at_minimum_width() {
         app.acknowledge_privacy();
         app.session
             .upsert(
-                &ClipboardCapture::Image(
+                ClipboardCapture::Image(
                     include_bytes!("../../docs/brand/assets/export/icon-128.png").to_vec(),
                 ),
                 None,
@@ -192,7 +192,7 @@ fn image_and_file_details_support_notes_and_actions_at_minimum_width() {
             .unwrap();
         app.session
             .upsert(
-                &ClipboardCapture::Files(vec![r"C:\示例\项目清单.txt".into()]),
+                ClipboardCapture::Files(vec![r"C:\示例\项目清单.txt".into()]),
                 None,
             )
             .unwrap();
@@ -249,6 +249,83 @@ fn image_and_file_details_support_notes_and_actions_at_minimum_width() {
             click_history_control(&mut context, &mut target, app, "关闭");
             assert!(!app.detail_open);
         }
+    });
+}
+
+#[test]
+fn large_records_stay_bounded_in_memory_and_hibernation_purges_ui_caches() {
+    with_test_app("com.local.clipboard-history-memory-test", |app| {
+        use crate::domain::item::LIST_PREVIEW_CHARS;
+        use crate::domain::{ClipboardCapture, DETAIL_MAX_CHARS};
+        use crate::infrastructure::image::{DETAIL_IMAGE_MAX, encode_png};
+
+        app.acknowledge_privacy();
+
+        // 1. 写入多条数 MB 大文本与超高清大图（2400 × 1800）。
+        let huge_text = format!("开头标记\r\n{}", "大".repeat(1_500_000));
+        let Reply::Upserted {
+            item: text_summary, ..
+        } = app
+            .session
+            .upsert(ClipboardCapture::Text(huge_text.clone()), None)
+            .unwrap()
+        else {
+            panic!("expected upserted text");
+        };
+
+        let big_rgba = [20u8, 120, 220, 255].repeat(2400 * 1800);
+        let big_png = encode_png(&big_rgba, 2400, 1800).unwrap();
+        let Reply::Upserted {
+            item: img_summary, ..
+        } = app
+            .session
+            .upsert(ClipboardCapture::Image(big_png.clone()), None)
+            .unwrap()
+        else {
+            panic!("expected upserted image");
+        };
+
+        app.refresh();
+        assert_eq!(app.rows.len(), 2);
+        // 列表快照只保留 240 字以内的紧凑预览，且在未渲染前不解码任何缩略图位图。
+        assert!(app.rows[1].preview.chars().count() <= LIST_PREVIEW_CHARS + 1);
+        assert_eq!(app.thumb_cache.len(), 0);
+
+        // 渲染一帧后仅按需解码可见图片行的轻量缩略图（<= 216 × 102）。
+        let mut context = cpui::Context::new(cpui::Theme::light());
+        let mut target = cpui::Offscreen::new(440.0, 640.0, 1.0).unwrap();
+        context.frame(&mut target, app);
+        assert_eq!(app.thumb_cache.len(), 1);
+
+        // 2. 打开大文本详情：仅加载截断后的前 DETAIL_MAX_CHARS 字，但完整读取仍能拿到数 MB 原文。
+        assert!(app.open_detail(text_summary.id));
+        let detail = app.detail_item.as_ref().unwrap();
+        assert!(detail.truncated);
+        assert_eq!(detail.content.chars().count(), DETAIL_MAX_CHARS);
+        let full_text = app.session.get(text_summary.id).unwrap().unwrap();
+        assert_eq!(full_text.content.len(), huge_text.len());
+
+        // 3. 打开超高清图片详情：位图长边按 DETAIL_IMAGE_MAX 缩放，且执行列表操作（如删除）后立即释放详情数据与位图。
+        assert!(app.open_detail(img_summary.id));
+        let (dw, dh) = app.detail_bitmap.as_ref().unwrap().size();
+        assert!(dw <= DETAIL_IMAGE_MAX && dh <= DETAIL_IMAGE_MAX);
+        app.hovered_row = Some(img_summary.id);
+        context.frame(&mut target, app);
+        click_history_control(&mut context, &mut target, app, "删除");
+        assert!(!app.detail_open);
+        assert!(app.detail_item.is_none());
+        assert!(app.detail_bitmap.is_none());
+
+        // 4. 进入托盘休眠态：所有行快照与缩略图位图缓存全部清空归零，呼出窗口后立即恢复剩余记录。
+        app.enter_hibernation();
+        assert!(app.rows.is_empty());
+        assert_eq!(app.rows.capacity(), 0);
+        assert_eq!(app.thumb_cache.len(), 0);
+        assert!(app.dirty);
+
+        cpui::doctest::update(|control| app.show_window(control));
+        assert_eq!(app.rows.len(), 1);
+        assert!(!app.dirty);
     });
 }
 
@@ -329,25 +406,41 @@ fn file_rows_show_the_type_and_name() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("empty.txt");
     std::fs::write(&file, []).unwrap();
-    let folder = sample_item(ItemKind::Files, dir.path().to_str().unwrap());
-    let file = sample_item(ItemKind::Files, file.to_str().unwrap());
-    assert_eq!(RowView::from_item(&folder).type_label, "文件夹");
-    let row = RowView::from_item(&file);
+    let folder = sample_summary(ItemKind::Files, dir.path().to_str().unwrap());
+    let file = sample_summary(ItemKind::Files, file.to_str().unwrap());
+    assert_eq!(RowView::from_summary(folder).type_label, "文件夹");
+    let row = RowView::from_summary(file);
     assert_eq!(row.type_label, "文件");
     assert_eq!(row.preview, "empty.txt");
 }
 
-fn sample_item(kind: ItemKind, content: &str) -> HistoryItem {
-    HistoryItem {
+fn sample_summary(kind: ItemKind, content: &str) -> HistorySummary {
+    let meta = crate::domain::item::summarize_files(content, 240);
+    let (preview, file_count, first_path, can_preview) = match kind {
+        ItemKind::Files => (
+            meta.preview,
+            meta.file_count,
+            meta.first_path,
+            meta.can_preview,
+        ),
+        ItemKind::Image => (content.into(), 0, None, true),
+        ItemKind::Text => (
+            crate::domain::item::flatten_text_preview(content, 240),
+            0,
+            None,
+            false,
+        ),
+    };
+    HistorySummary {
         id: 1,
         kind,
-        content: content.into(),
+        preview,
         phrase_name: None,
         source_exe: None,
-        image_width: 1600,
-        image_height: 900,
+        file_count,
+        first_path,
+        can_preview,
         thumbnail: None,
-        image: None,
         created_at: 0,
         last_copied_at: 0,
         copy_count: 1,
@@ -358,7 +451,7 @@ fn sample_item(kind: ItemKind, content: &str) -> HistoryItem {
 
 #[test]
 fn image_rows_without_a_thumbnail_show_a_placeholder() {
-    let row = RowView::from_item(&sample_item(ItemKind::Image, "图片 1600 × 900"));
+    let row = RowView::from_summary(sample_summary(ItemKind::Image, "图片 1600 × 900"));
     assert_eq!(row.type_label, "图片");
     assert_eq!(row.preview, "缩略图不可用");
     assert!(!row.time.is_empty());

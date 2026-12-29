@@ -1,4 +1,5 @@
 //! 备份使用独立数据库快照，恢复只导入 ClipShelf 的表数据。
+//! 旧版本（v1~v7）备份在恢复准备阶段会自动通过 `migrate` 升级为 Schema v8 冷热双表。
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -9,12 +10,14 @@ use tempfile::{Builder, TempDir, TempPath};
 
 use super::{SCHEMA_VERSION, migrate, to_msg, vacuum_into};
 
-const TABLES: [(&str, &str); 3] = [
+const TABLES: [(&str, &str); 4] = [
     (
         "history_items",
         "id, kind, content, content_hash, image_png, thumb_png, image_width, image_height, \
-         byte_size, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe, phrase_name",
+         byte_size, created_at, last_copied_at, copy_count, is_pinned, is_favorite, source_exe, \
+         phrase_name, file_count, first_path, can_preview",
     ),
+    ("history_payloads", "item_id, text_content, image_png"),
     ("settings", "key, value"),
     ("excluded_apps", "path_key, path"),
 ];
@@ -74,6 +77,9 @@ pub(super) fn restore(backup: PreparedRestore, live: &Path) -> Result<PathBuf, S
     let mut writer = open_existing(live, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     writer
         .pragma_update(None, "synchronous", "FULL")
+        .map_err(to_msg)?;
+    writer
+        .pragma_update(None, "foreign_keys", "ON")
         .map_err(to_msg)?;
     let source = database_path
         .to_str()
@@ -179,10 +185,10 @@ fn check_schema(conn: &Connection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{HistoryItem, ItemKind};
+    use crate::domain::{HistorySummary, ItemKind};
     use crate::infrastructure::database::{self, ImagePayload, NewItem, Reply};
 
-    fn insert(conn: &mut Connection, item: NewItem) -> HistoryItem {
+    fn insert(conn: &mut Connection, item: NewItem) -> HistorySummary {
         let Reply::Upserted { item, .. } =
             database::upsert(conn, item, Some(r"C:\Windows\notepad.exe")).unwrap()
         else {
@@ -198,8 +204,9 @@ mod tests {
         let exported = dir.path().join("exported.db");
         let mut live = database::open(&live_path).unwrap();
         live.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        let text = insert(&mut live, NewItem::Text("备份中的文字".into()));
-        insert(&mut live, NewItem::Text(text.content.clone()));
+        let raw_text = "备份中的文字\r\n第二行";
+        let text = insert(&mut live, NewItem::Text(raw_text.into()));
+        insert(&mut live, NewItem::Text(raw_text.into()));
         database::set_pinned(&live, text.id, true).unwrap();
         database::set_favorite(&live, text.id, true).unwrap();
         database::set_phrase_name(&live, text.id, "备份名称").unwrap();
@@ -207,7 +214,7 @@ mod tests {
         let image = insert(
             &mut live,
             NewItem::Image(ImagePayload {
-                png: png.clone(),
+                png: Some(png.clone()),
                 thumbnail: png.clone(),
                 width: 16,
                 height: 16,
@@ -230,7 +237,7 @@ mod tests {
 
         let restored = database::get(&live, text.id).unwrap().unwrap();
         assert_eq!(restored.kind, ItemKind::Text);
-        assert_eq!(restored.content, text.content);
+        assert_eq!(restored.content, raw_text);
         assert_eq!(restored.copy_count, 2);
         assert_eq!(restored.source_exe, text.source_exe);
         assert!(restored.is_pinned && restored.is_favorite);
@@ -253,7 +260,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .content,
-            replacement.content
+            "恢复前的文字"
         );
         assert_eq!(
             database::get_setting(&safety, "appearance")
@@ -290,16 +297,36 @@ mod tests {
     }
 
     #[test]
-    fn restore_migrates_the_snapshot_without_modifying_the_original_backup() {
+    fn restore_migrates_legacy_v5_and_v7_snapshots_without_modifying_original() {
         let dir = tempfile::tempdir().unwrap();
         let live_path = dir.path().join("history.db");
         let source = dir.path().join("version-five.db");
         let live = database::open(&live_path).unwrap();
-        let mut old = database::open(&source).unwrap();
-        insert(&mut old, NewItem::Text("来自旧版本".into()));
+
+        // 构造真实的旧版 v5 单表数据库（原文与原图仍在 history_items 内）。
+        let old = Connection::open(&source).unwrap();
         old.execute_batch(
-            "ALTER TABLE history_items DROP COLUMN phrase_name;
-             DROP TABLE excluded_apps;
+            "CREATE TABLE history_items (
+                 id              INTEGER PRIMARY KEY,
+                 kind            INTEGER NOT NULL DEFAULT 0,
+                 content         TEXT NOT NULL,
+                 content_hash    TEXT NOT NULL UNIQUE,
+                 image_png       BLOB,
+                 thumb_png       BLOB,
+                 image_width     INTEGER NOT NULL DEFAULT 0,
+                 image_height    INTEGER NOT NULL DEFAULT 0,
+                 byte_size       INTEGER NOT NULL DEFAULT 0,
+                 created_at      INTEGER NOT NULL,
+                 last_copied_at  INTEGER NOT NULL,
+                 copy_count      INTEGER NOT NULL DEFAULT 1,
+                 is_pinned       INTEGER NOT NULL DEFAULT 0,
+                 is_favorite     INTEGER NOT NULL DEFAULT 0,
+                 source_exe      TEXT
+             );
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings(key, value) VALUES ('capacity', '1000');
+             INSERT INTO history_items(kind, content, content_hash, created_at, last_copied_at)
+                 VALUES (0, '来自旧版本\r\n完整正文', 'legacy-hash', 1, 1);
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -308,8 +335,15 @@ mod tests {
         assert_eq!(prepared.records, 1);
         restore(prepared, &live_path).unwrap();
         let restored = database::get(&live, 1).unwrap().unwrap();
-        assert_eq!(restored.content, "来自旧版本");
+        assert_eq!(restored.content, "来自旧版本\r\n完整正文");
         assert!(restored.phrase_name.is_none());
+        let Reply::Items { items, .. } =
+            database::list(&live, 0, 10, database::Scope::All).unwrap()
+        else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(items[0].preview, "来自旧版本 完整正文");
+
         let version: i64 = old
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
@@ -338,7 +372,7 @@ mod tests {
         assert_eq!(database::count(&live).unwrap(), 1);
         assert_eq!(
             database::get(&live, current.id).unwrap().unwrap().content,
-            current.content
+            "当前记录"
         );
     }
 }

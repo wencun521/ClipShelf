@@ -34,8 +34,10 @@ impl HistoryApp {
             Ok(request) => {
                 self.pending_paste = Some(request);
                 self.paste_keeps_open = keep_open;
-                self.dismiss_detail();
-                if !keep_open {
+                if keep_open {
+                    self.dismiss_detail();
+                } else {
+                    self.enter_hibernation();
                     ui.hide_window();
                 }
             }
@@ -92,7 +94,7 @@ impl HistoryApp {
                     Ok(_) => {
                         self.paste_keeps_open = false;
                         self.status = "已复制到剪贴板".into();
-                        self.dismiss_detail();
+                        self.enter_hibernation();
                         ui.hide_window();
                     }
                     Err(err) => self.status = format!("写回失败：{err}"),
@@ -149,7 +151,7 @@ impl HistoryApp {
                         } else {
                             "已复制路径".into()
                         };
-                        self.dismiss_detail();
+                        self.enter_hibernation();
                         ui.hide_window();
                     }
                     Err(err) => self.status = format!("写回失败：{err}"),
@@ -198,7 +200,7 @@ impl HistoryApp {
                         "已取消置顶"
                     }
                     .to_string();
-                    self.detail_open = false;
+                    self.dismiss_detail();
                     self.refresh();
                 }
                 Err(err) => self.status = err,
@@ -211,7 +213,7 @@ impl HistoryApp {
                         "已取消收藏"
                     }
                     .to_string();
-                    self.detail_open = false;
+                    self.dismiss_detail();
                     self.refresh();
                 }
                 Err(err) => self.status = err,
@@ -221,8 +223,13 @@ impl HistoryApp {
                     .detail_item
                     .as_ref()
                     .filter(|item| item.id == id)
-                    .or_else(|| self.items.iter().find(|item| item.id == id))
-                    .and_then(|item| item.source_exe.clone());
+                    .and_then(|item| item.source_exe.clone())
+                    .or_else(|| {
+                        self.rows
+                            .iter()
+                            .find(|row| row.id == id)
+                            .and_then(|row| row.source_exe.clone())
+                    });
                 if let Some(path) = path {
                     self.set_app_excluded(path, true);
                     self.status.clone_from(&self.excluded_apps_status);
@@ -235,7 +242,7 @@ impl HistoryApp {
                     } else {
                         "记录不存在".to_string()
                     };
-                    self.detail_open = false;
+                    self.dismiss_detail();
                     self.refresh();
                 }
                 Err(err) => self.status = err,
@@ -243,7 +250,7 @@ impl HistoryApp {
             Action::Clear => match self.session.clear(false) {
                 Ok(affected) => {
                     self.status = format!("已清空 {affected} 条非置顶记录");
-                    self.detail_open = false;
+                    self.dismiss_detail();
                     self.refresh();
                 }
                 Err(err) => self.status = err,

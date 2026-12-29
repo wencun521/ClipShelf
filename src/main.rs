@@ -3,6 +3,9 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod app;
 mod domain;
 mod event;
@@ -163,7 +166,7 @@ fn run_console() -> Result<(), Box<dyn Error>> {
                 if content.is_empty() || session.is_internal_write(seq, &content) {
                     continue;
                 }
-                match session.upsert(&content, source_exe) {
+                match session.upsert(content, source_exe) {
                     Ok(Reply::Upserted {
                         item,
                         is_new,

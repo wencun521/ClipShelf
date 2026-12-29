@@ -1,37 +1,65 @@
-//! 图片入库前的准备：校验 PNG、生成列表缩略图，并统一编码成 PNG。
-//!
-//! 剪贴板里的图片先被转换成 PNG 字节再进入这里；缩略图单独保存，
-//! 列表只解码缩略图，原图只在打开详情时读取。
+//! 图片入库与展示的流式处理：
+//! - 剪贴板 PNG 与磁盘图片文件统一通过 WIC 按目标尺寸流式缩放生成缩略图，不再整图展开 RGBA；
+//! - `CF_DIB` 位图在采集阶段已握有一次 RGBA，直接同时产出原图 PNG 与缩略图；
+//! - 详情页预览按视口分辨率上限缩放解码，避免 4K/8K 原图撑高进程内存。
 
 use std::path::Path;
 
 use cpui::Bitmap;
 
-/// 缩略图长边上限，逻辑像素。列表行高 66，320 足够覆盖高 DPI。
-pub const THUMB_MAX: u32 = 320;
+use super::windows::wic::{self, fit_within};
+use crate::domain::item::has_image_extension;
 
-/// 图片文件读取上限，避免把超大文件读进内存。
-const MAX_FILE_BYTES: u64 = 40 * 1024 * 1024;
+/// 列表缩略图包络尺寸（对应列表 `96 × 45` 逻辑像素在 225% 高 DPI 下的物理像素，单张最大仅 ~88 KB RGBA）。
+pub const THUMB_MAX_WIDTH: u32 = 216;
+pub const THUMB_MAX_HEIGHT: u32 = 102;
+
+/// 图片详情抽屉预览长边上限（抽屉最大 408 × 460 逻辑像素，1280 足够覆盖 275%~300% DPI）。
+pub const DETAIL_IMAGE_MAX: u32 = 1280;
+
+/// 文件详情抽屉内附带图片预览的长边上限（抽屉内限高 240 逻辑像素）。
+pub const DETAIL_FILE_IMAGE_MAX: u32 = 720;
+
+/// 图片文件读取上限，避免异常超大文件耗时过长。
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct PreparedImage {
-    /// 原图 PNG 字节，直接存进数据库。
+    /// 原图 PNG 字节，存入冷表。
     pub png: Vec<u8>,
-    /// 缩略图 PNG 字节，列表加载。
+    /// 缩略图 PNG 字节，存入热表供列表按需解码。
     pub thumbnail: Vec<u8>,
     pub width: u32,
     pub height: u32,
 }
 
-/// 校验 PNG 并生成缩略图。解码失败或尺寸异常时返回可展示的错误。
+/// 资源管理器复制图片文件时仅提取轻量缩略图与原始尺寸，不再重编码整张原图入库。
+pub struct PreparedFileThumbnail {
+    pub thumbnail: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 校验 PNG 并通过 WIC 流式生成缩略图（不解码全尺寸 RGBA）。
 pub fn prepare(png: Vec<u8>) -> Result<PreparedImage, String> {
-    let bitmap = Bitmap::from_png(&png).map_err(|err| format!("无法读取图片：{err}"))?;
-    let (width, height) = bitmap.size();
+    let scaled = wic::decode_bytes_scaled(&png, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT)?;
+    let thumbnail = encode_png(&scaled.rgba, scaled.width, scaled.height)?;
+    Ok(PreparedImage {
+        png,
+        thumbnail,
+        width: scaled.orig_width,
+        height: scaled.orig_height,
+    })
+}
+
+/// 由 `CF_DIB` 已经转换出的 RGBA 单次产出原图 PNG 与缩略图，省去二次解码。
+pub fn prepare_from_rgba(rgba: &[u8], width: u32, height: u32) -> Result<PreparedImage, String> {
     if width == 0 || height == 0 {
         return Err("图片尺寸无效".into());
     }
-    let (thumb_width, thumb_height, thumb_rgba) =
-        thumbnail_rgba(bitmap.rgba(), width, height, THUMB_MAX);
-    let thumbnail = encode_png(&thumb_rgba, thumb_width, thumb_height)?;
+    let (thumb_w, thumb_h, thumb_rgba) =
+        thumbnail_rgba(rgba, width, height, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
+    let thumbnail = encode_png(&thumb_rgba, thumb_w, thumb_h)?;
+    let png = encode_png(rgba, width, height)?;
     Ok(PreparedImage {
         png,
         thumbnail,
@@ -40,8 +68,8 @@ pub fn prepare(png: Vec<u8>) -> Result<PreparedImage, String> {
     })
 }
 
-/// 资源管理器里复制的图片文件：读取并解码。PNG 直接复用原字节，其余走 WIC。
-pub fn prepare_file(path: &Path) -> Result<PreparedImage, String> {
+/// 资源管理器里复制的图片文件：通过 WIC 文件流直接流式生成缩略图，既不整文件读入内存也不重编码原图。
+pub fn prepare_file_thumbnail(path: &Path) -> Result<PreparedFileThumbnail, String> {
     let metadata = std::fs::metadata(path).map_err(|err| format!("无法读取文件信息：{err}"))?;
     if !metadata.is_file() {
         return Err("不是图片文件".into());
@@ -52,41 +80,34 @@ pub fn prepare_file(path: &Path) -> Result<PreparedImage, String> {
     if metadata.len() > MAX_FILE_BYTES {
         return Err("图片文件过大".into());
     }
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-    {
-        let bytes = std::fs::read(path).map_err(|err| format!("无法读取图片文件：{err}"))?;
-        return prepare(bytes);
-    }
-    let (width, height, rgba) = super::windows::wic::decode(path)?;
-    from_rgba(rgba, width, height)
-}
-
-/// 按扩展名判断是否可能是图片；实际能否解码仍由 `prepare_file` 决定。
-pub fn looks_like_image(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
-        matches!(
-            ext.to_string_lossy().to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff"
-        )
-    })
-}
-
-/// 把已解码的 RGBA 像素编码成原图与缩略图两份 PNG。
-fn from_rgba(rgba: Vec<u8>, width: u32, height: u32) -> Result<PreparedImage, String> {
-    if width == 0 || height == 0 {
-        return Err("图片尺寸无效".into());
-    }
-    let png = encode_png(&rgba, width, height)?;
-    let (thumb_width, thumb_height, thumb_rgba) = thumbnail_rgba(&rgba, width, height, THUMB_MAX);
-    let thumbnail = encode_png(&thumb_rgba, thumb_width, thumb_height)?;
-    Ok(PreparedImage {
-        png,
+    let scaled = wic::decode_file_scaled(path, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT)?;
+    let thumbnail = encode_png(&scaled.rgba, scaled.width, scaled.height)?;
+    Ok(PreparedFileThumbnail {
         thumbnail,
-        width,
-        height,
+        width: scaled.orig_width,
+        height: scaled.orig_height,
     })
+}
+
+/// 按视口上限将编码图片字节解码为 `Bitmap`，供详情抽屉展示。
+pub fn decode_detail_bytes(bytes: &[u8], max_dim: u32) -> Option<Bitmap> {
+    let scaled = wic::decode_bytes_scaled(bytes, max_dim, max_dim).ok()?;
+    Bitmap::from_rgba(scaled.width, scaled.height, scaled.rgba)
+}
+
+/// 按视口上限将磁盘图片文件解码为 `Bitmap`，供文件详情抽屉展示。
+pub fn decode_detail_file(path: &Path, max_dim: u32) -> Option<Bitmap> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let scaled = wic::decode_file_scaled(path, max_dim, max_dim).ok()?;
+    Bitmap::from_rgba(scaled.width, scaled.height, scaled.rgba)
+}
+
+/// 按扩展名判断是否可能是图片；实际能否解码仍由 WIC 决定。
+pub fn looks_like_image(path: &Path) -> bool {
+    has_image_extension(path)
 }
 
 pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -109,14 +130,18 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
-/// 等比缩小到长边不超过 `max`；原图本来就小则原样返回。
-fn thumbnail_rgba(rgba: &[u8], width: u32, height: u32, max: u32) -> (u32, u32, Vec<u8>) {
-    let longest = width.max(height);
-    if longest <= max {
+/// 等比缩小 RGBA 像素到 `(max_width, max_height)` 包络框内（供 `CF_DIB` 内存块直接生成缩略图）。
+fn thumbnail_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> (u32, u32, Vec<u8>) {
+    let (target_w, target_h) = fit_within(width, height, max_width, max_height);
+    if (target_w, target_h) == (width, height) {
         return (width, height, rgba.to_vec());
     }
-    let target_w = ((width as f64 * max as f64 / longest as f64).round() as u32).clamp(1, width);
-    let target_h = ((height as f64 * max as f64 / longest as f64).round() as u32).clamp(1, height);
     let mut out = vec![0u8; target_w as usize * target_h as usize * 4];
     for ty in 0..target_h {
         let y0 = (ty as u64 * height as u64 / target_h as u64) as u32;
@@ -163,20 +188,25 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_keeps_aspect_ratio() {
+    fn thumbnail_keeps_aspect_ratio_within_list_envelope() {
         let rgba = solid(1000, 500, [1, 2, 3, 255]);
         let png = encode_png(&rgba, 1000, 500).unwrap();
         let prepared = prepare(png).unwrap();
         assert_eq!((prepared.width, prepared.height), (1000, 500));
         let thumb = Bitmap::from_png(&prepared.thumbnail).unwrap();
-        assert_eq!(thumb.size(), (320, 160));
-        assert_eq!(thumb.rgba(), solid(320, 160, [1, 2, 3, 255]).as_slice());
+        // 1000×500 放入 216×102 包络框，高度先触顶 102，宽度等比为 204。
+        assert_eq!(thumb.size(), (204, 102));
+        assert_eq!(thumb.rgba(), solid(204, 102, [1, 2, 3, 255]).as_slice());
+
+        let direct = prepare_from_rgba(&rgba, 1000, 500).unwrap();
+        let direct_thumb = Bitmap::from_png(&direct.thumbnail).unwrap();
+        assert_eq!(direct_thumb.size(), (204, 102));
     }
 
     #[test]
     fn small_images_are_not_enlarged() {
         let rgba = solid(8, 6, [9, 9, 9, 255]);
-        let (w, h, _) = thumbnail_rgba(&rgba, 8, 6, THUMB_MAX);
+        let (w, h, _) = thumbnail_rgba(&rgba, 8, 6, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
         assert_eq!((w, h), (8, 6));
     }
 
@@ -196,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_file_decodes_through_wic() {
+    fn jpeg_file_streams_thumbnail_through_wic() {
         let bytes = include_bytes!("../../tests/fixtures/sample.jpg");
         let path = std::env::temp_dir().join(format!(
             "clipshelf-jpeg-file-{}-{}.jpg",
@@ -207,18 +237,19 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::write(&path, bytes).unwrap();
-        let prepared = prepare_file(&path);
+        let prepared = prepare_file_thumbnail(&path);
+        let detail = decode_detail_file(&path, DETAIL_FILE_IMAGE_MAX);
         let _ = std::fs::remove_file(&path);
         let prepared = prepared.unwrap();
         assert_eq!((prepared.width, prepared.height), (8, 8));
-        assert_eq!(Bitmap::from_png(&prepared.png).unwrap().size(), (8, 8));
         assert!(Bitmap::from_png(&prepared.thumbnail).is_ok());
+        assert_eq!(detail.unwrap().size(), (8, 8));
     }
 
     #[test]
-    fn png_file_is_read_from_disk() {
-        let rgba = solid(6, 4, [12, 34, 56, 255]);
-        let png = encode_png(&rgba, 6, 4).unwrap();
+    fn png_file_streams_thumbnail_without_full_reencode() {
+        let rgba = solid(600, 400, [12, 34, 56, 255]);
+        let png = encode_png(&rgba, 600, 400).unwrap();
         let path = std::env::temp_dir().join(format!(
             "clipshelf-image-file-{}-{}.png",
             std::process::id(),
@@ -228,10 +259,10 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::write(&path, &png).unwrap();
-        let prepared = prepare_file(&path).unwrap();
+        let prepared = prepare_file_thumbnail(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_eq!((prepared.width, prepared.height), (6, 4));
-        assert_eq!(prepared.png, png);
-        assert!(!prepared.thumbnail.is_empty());
+        assert_eq!((prepared.width, prepared.height), (600, 400));
+        let thumb = Bitmap::from_png(&prepared.thumbnail).unwrap();
+        assert_eq!(thumb.size(), (153, 102));
     }
 }

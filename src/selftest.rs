@@ -102,6 +102,10 @@ fn run_with(path: &PathBuf) -> Result<(), String> {
     check(!is_new, "重复内容不应新增记录")?;
     eq_i64(second.copy_count, 2, "重复复制应累加次数")?;
     eq_i64(second.created_at, first.created_at, "首次记录时间不应变化")?;
+    check(
+        second.last_copied_at >= first.last_copied_at,
+        "重复复制时间不应早于首次记录",
+    )?;
     step("重复复制去重：copy_count = 2，created_at 不变")?;
 
     // 4. 文件列表：CF_HDROP → 文件记录，写回仍是文件列表。
@@ -146,11 +150,13 @@ fn run_with(path: &PathBuf) -> Result<(), String> {
     let png = encode_png(&rgba, 2, 2)?;
     clipboard::write_image(&png)?;
     let (content, seq) = next_clipboard(&event_rx)?;
-    let read_png = match &content {
-        ClipboardCapture::Image(bytes) => bytes,
-        _ => return Err("图片复制未被识别为图片".into()),
-    };
-    check(read_png == &png, "读取到的图片与写入的 PNG 不一致")?;
+    let read_png = content
+        .image_png()
+        .ok_or_else(|| "图片复制未被识别为图片".to_string())?;
+    check(
+        read_png == png.as_slice(),
+        "读取到的图片与写入的 PNG 不一致",
+    )?;
     check(
         !session.is_internal_write(seq, &content),
         "外部图片复制被误判为内部写回",
@@ -243,8 +249,11 @@ fn upserted(
     session: &mut Session,
     content: &ClipboardCapture,
 ) -> Result<(HistoryItem, bool), String> {
-    match session.upsert(content, None)? {
-        Reply::Upserted { item, is_new, .. } => Ok((item, is_new)),
+    match session.upsert(content.clone(), None)? {
+        Reply::Upserted { item, is_new, .. } => {
+            let full = get_item(session, item.id)?;
+            Ok((full, is_new))
+        }
         Reply::Error(err) => Err(err),
         _ => Err("意外的存储回复".into()),
     }

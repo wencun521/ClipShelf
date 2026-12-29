@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cpui::{Color, IconName, Key, Ui};
 
-use crate::app::{Action, Filter, HistoryApp, RowView};
+use crate::app::{Action, Filter, HistoryApp, RowView, ThumbnailCache};
 use crate::domain::ItemKind;
 use crate::infrastructure::database::Stats;
 use crate::infrastructure::windows::paste::{self, ShortcutState};
@@ -77,9 +77,11 @@ fn row_heading_icon(ui: &mut Ui<'_>, row: &RowView) {
     }
 }
 
-fn row_preview(ui: &mut Ui<'_>, row: &RowView) {
+fn row_preview(ui: &mut Ui<'_>, row: &RowView, thumb_cache: &mut ThumbnailCache) {
     ui.row().w_fill().items_center().gap(6).children(|ui| {
-        if let Some(bitmap) = &row.thumbnail {
+        if let Some(bitmap) =
+            thumb_cache.get_or_decode(row.id, row.last_copied_at, row.thumbnail_png.as_deref())
+        {
             let (width, height) = bitmap.size();
             let scale = (96.0 / width.max(1) as f32).min(45.0 / height.max(1) as f32);
             ui.image(bitmap)
@@ -203,7 +205,7 @@ impl HistoryApp {
         let narrow = ui.window_size().0 < 460.0;
         let stats = self.stats;
         let total = self.total;
-        let has_more = (self.items.len() as i64) < total;
+        let has_more = (self.rows.len() as i64) < total;
         let mut filter = self.filter;
         let mut load_more_clicked = false;
         let show_total = !self.query.trim().is_empty();
@@ -253,12 +255,13 @@ impl HistoryApp {
             && self.menu_row_id.is_none();
         let escape = selecting && ui.take_key(Key::Escape);
         if escape {
+            self.enter_hibernation();
             ui.hide_window();
         }
-        if selecting && !escape && !self.items.is_empty() {
+        if selecting && !escape && !self.rows.is_empty() {
             let command = ui.input().command;
             let shift = ui.input().shift;
-            let last = self.items.len() - 1;
+            let last = self.rows.len() - 1;
             if ui.take_key(Key::Down) {
                 self.selected = (self.selected + 1).min(last);
                 moved = true;
@@ -268,7 +271,7 @@ impl HistoryApp {
                 moved = true;
             }
             if ui.take_key(Key::Enter) && self.keyboard_paste.is_none() {
-                let id = self.items[self.selected.min(last)].id;
+                let id = self.rows[self.selected.min(last)].id;
                 if command {
                     open_detail = Some(id);
                 } else if shift {
@@ -291,7 +294,7 @@ impl HistoryApp {
             self.keyboard_paste = None;
         }
 
-        if self.items.is_empty() {
+        if self.rows.is_empty() {
             self.hovered_row = None;
             self.menu_row_id = None;
             let (title, description) = if !self.query.trim().is_empty() {
@@ -322,6 +325,7 @@ impl HistoryApp {
         } else {
             // 只在数据变化时生成的行快照；移出再放回，避免闭包借用整个 self。
             let rows = std::mem::take(&mut self.rows);
+            let mut thumb_cache = std::mem::take(&mut self.thumb_cache);
             let selected = self.selected.min(rows.len() - 1);
             let previous_hover = self.hovered_row;
             let mut hovered_now = None;
@@ -420,7 +424,7 @@ impl HistoryApp {
                                         .truncate()
                                         .tooltip(name);
                                 }
-                                row_preview(ui, row);
+                                row_preview(ui, row, &mut thumb_cache);
                             });
                         });
 
@@ -458,6 +462,7 @@ impl HistoryApp {
                 self.menu_row_id = Some(id);
             }
             self.rows = rows;
+            self.thumb_cache = thumb_cache;
 
             if let Some(id) = self.menu_row_id {
                 let target = self

@@ -1,11 +1,8 @@
 //! Win32 全局剪贴板监听与读写。
 //!
-//! 监听使用隐藏的 message-only 窗口 + `AddClipboardFormatListener`，
-//! 不用定时轮询。读取按以下优先级取一种内容（与 EcoPaste 默认顺序一致）：
-//! 1. 文件列表（`CF_HDROP`，资源管理器复制文件/文件夹）；
-//! 2. 图片（注册格式 `PNG` 或 `CF_DIB`，统一转成 PNG）；
-//! 3. 文本（`CF_UNICODETEXT`）。
-//! 所有正文只在本进程内传递，不写日志。
+//! 监听使用隐藏的 message-only 窗口 + `AddClipboardFormatListener`，不用定时轮询。
+//! 读取在 `OpenClipboard` 锁内仅基于 `GlobalLock` 原始切片做最小化提取并立即释放系统剪贴板锁，
+//! PNG 编码与缩略图降采样均在锁外完成，既消除中间大块 `Vec` 拷贝，也不阻塞外部截图/复制应用。
 
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -37,7 +34,8 @@ use windows::core::{PWSTR, w};
 use crate::domain::ClipboardCapture;
 use crate::domain::service::files_content;
 use crate::event::{AppEvent, EventSender};
-use crate::infrastructure::image::encode_png;
+use crate::infrastructure::database::MAX_TEXT_BYTES;
+use crate::infrastructure::image::prepare_from_rgba;
 
 static SENDER: OnceLock<Mutex<EventSender>> = OnceLock::new();
 static WAKER: OnceLock<cpui::Waker> = OnceLock::new();
@@ -53,6 +51,19 @@ const MAX_OPEN_ATTEMPTS: u32 = 5;
 const RETRY_DELAY: Duration = Duration::from_millis(20);
 /// 单张图片允许的最大像素数，超出后不记录，避免异常数据撑爆数据库。
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// 持有剪贴板锁期间提取出的最小原始载荷；锁外再做重型编码。
+enum RawClipboard {
+    Empty,
+    Files(Vec<String>),
+    Png(Vec<u8>),
+    Dib {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    Text(String),
+}
 
 /// 在独立线程中启动监听。注册失败会通过 `ListenerStopped` 事件报告。
 pub fn spawn(sender: EventSender) -> JoinHandle<()> {
@@ -114,10 +125,10 @@ unsafe fn run_message_loop() -> Result<(), String> {
 }
 
 fn notify(event: AppEvent) {
-    if let Some(sender) = SENDER.get() {
-        if let Ok(sender) = sender.lock() {
-            let _ = sender.send(event);
-        }
+    if let Some(sender) = SENDER.get()
+        && let Ok(sender) = sender.lock()
+    {
+        let _ = sender.send(event);
     }
     if let Some(waker) = WAKER.get() {
         waker.wake();
@@ -171,6 +182,7 @@ pub fn read_text() -> Result<String, String> {
     Err(last_error)
 }
 
+/// 直接在 `GlobalLock` 拿到的 UTF-16 切片上定位空终止符并单次编码为 UTF-8，零 `Vec<u16>` 中间拷贝。
 unsafe fn read_open_clipboard() -> Result<String, String> {
     let handle = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }
         .map_err(|e| format!("GetClipboardData: {e}"))?;
@@ -184,19 +196,31 @@ unsafe fn read_open_clipboard() -> Result<String, String> {
         return Err("GlobalLock 失败".into());
     }
     let units = unsafe { std::slice::from_raw_parts(pointer as *const u16, size / 2) };
-    let text = String::from_utf16_lossy(
-        units
-            .iter()
-            .copied()
-            .take_while(|unit| *unit != 0)
-            .collect::<Vec<u16>>()
-            .as_slice(),
-    );
+    let end = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+
+    // 每个 UTF-16 码元至少对应 1 字节 UTF-8；超出上限时直接解锁拦截，避免分配上百 MB 字符串。
+    if end > MAX_TEXT_BYTES {
+        let _ = unsafe { GlobalUnlock(hglobal) };
+        return Err(format!(
+            "文本超过 {} MB 上限，已跳过记录",
+            MAX_TEXT_BYTES / (1024 * 1024)
+        ));
+    }
+    let text = String::from_utf16_lossy(&units[..end]);
     let _ = unsafe { GlobalUnlock(hglobal) };
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(format!(
+            "文本超过 {} MB 上限，已跳过记录",
+            MAX_TEXT_BYTES / (1024 * 1024)
+        ));
+    }
     Ok(text)
 }
 
-/// 在同一次打开剪贴板期间采集正文、所有者和序列号。
+/// 在同一次打开剪贴板期间快速采集原始数据、所有者和序列号；重型 PNG 编码在 `CloseClipboard` 后执行。
 fn read_clipboard() -> Result<Option<AppEvent>, String> {
     let observed_at = Instant::now();
     let notification_seq = unsafe { GetClipboardSequenceNumber() };
@@ -207,7 +231,7 @@ fn read_clipboard() -> Result<Option<AppEvent>, String> {
             thread::sleep(RETRY_DELAY);
         }
         let last = attempt + 1 == MAX_OPEN_ATTEMPTS;
-        unsafe {
+        let (raw, seq, owner_pid, foreground_matches) = unsafe {
             if !has_recordable_format() {
                 if last {
                     return Ok(None);
@@ -223,25 +247,51 @@ fn read_clipboard() -> Result<Option<AppEvent>, String> {
             let owner_pid = GetClipboardOwner().ok().and_then(window_pid);
             let foreground_matches =
                 notification_seq != 0 && GetClipboardSequenceNumber() == notification_seq;
-            let result = read_open_content();
+            let raw = read_open_raw();
             let seq = GetClipboardSequenceNumber();
             let _ = CloseClipboard();
-            let content = result?;
-            if !content.is_empty() {
-                // 重试期间剪贴板若已变化，前台窗口快照属于上一条通知。
-                let source_exe = owner_pid
-                    .or(foreground_pid.filter(|_| foreground_matches))
-                    .and_then(process_exe);
-                return Ok(Some(AppEvent::Clipboard {
-                    content,
-                    seq,
-                    source_exe,
-                    observed_at,
-                }));
-            }
+            (raw?, seq, owner_pid, foreground_matches)
+        };
+
+        let content = finalize_capture(raw)?;
+        if !content.is_empty() {
+            let source_exe = owner_pid
+                .or(foreground_pid.filter(|_| foreground_matches))
+                .and_then(process_exe);
+            return Ok(Some(AppEvent::Clipboard {
+                content,
+                seq,
+                source_exe,
+                observed_at,
+            }));
         }
     }
     Ok(None)
+}
+
+/// 在释放系统剪贴板锁之后执行 PNG 编码与缩略图生成。
+fn finalize_capture(raw: RawClipboard) -> Result<ClipboardCapture, String> {
+    match raw {
+        RawClipboard::Empty => Ok(ClipboardCapture::Text(String::new())),
+        RawClipboard::Files(paths) => Ok(ClipboardCapture::Files(paths)),
+        RawClipboard::Png(png) => Ok(ClipboardCapture::Image(png)),
+        RawClipboard::Dib {
+            width,
+            height,
+            rgba,
+        } => {
+            let prepared = prepare_from_rgba(&rgba, width, height)
+                .map_err(|e| format!("图片转 PNG 失败：{e}"))?;
+            // rgba 在离开此作用域时立即释放，不会与后续入库内存叠加。
+            Ok(ClipboardCapture::PreparedImage {
+                png: prepared.png,
+                thumbnail: prepared.thumbnail,
+                width: prepared.width,
+                height: prepared.height,
+            })
+        }
+        RawClipboard::Text(text) => Ok(ClipboardCapture::Text(text)),
+    }
 }
 
 fn window_pid(window: HWND) -> Option<u32> {
@@ -255,7 +305,6 @@ fn window_pid(window: HWND) -> Option<u32> {
 
 fn process_exe(pid: u32) -> Option<String> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    // 容纳 Windows 长路径。查询失败时仍然关闭进程句柄。
     let mut path = vec![0u16; 32_768];
     let mut len = path.len() as u32;
     let result = unsafe {
@@ -280,64 +329,65 @@ fn has_recordable_format() -> bool {
         || png_format().is_some_and(available)
 }
 
-/// 在已打开的剪贴板上读取内容。
-///
-/// 一次复制可能同时带多种格式，按 EcoPaste 的默认顺序取一种：
-/// 文件列表 > 图片 > 文本。这样复制图片时不会被附带的文本占位抢走。
-unsafe fn read_open_content() -> Result<ClipboardCapture, String> {
+/// 在已打开的剪贴板上基于 `GlobalLock` 切片直接读取：文件列表 > 图片 > 文本。
+unsafe fn read_open_raw() -> Result<RawClipboard, String> {
     if let Ok(handle) = unsafe { GetClipboardData(CF_HDROP.0 as u32) }
-        && let Ok(paths) = unsafe { read_hdrop_paths(handle) }
+        && let Ok(paths) =
+            unsafe { with_global_bytes(handle, |bytes| Ok(parse_hdrop(bytes).unwrap_or_default())) }
         && !paths.is_empty()
     {
-        return Ok(ClipboardCapture::Files(paths));
+        return Ok(RawClipboard::Files(paths));
     }
-    if let Ok(png) = unsafe { read_image() } {
-        return Ok(ClipboardCapture::Image(png));
-    }
-    if let Ok(text) = unsafe { read_open_clipboard() }
-        && !text.is_empty()
-    {
-        return Ok(ClipboardCapture::Text(text));
-    }
-    Ok(ClipboardCapture::Text(String::new()))
-}
 
-/// 读取一张图片并统一转成 PNG：优先剪贴板里的 `PNG` 格式，退回 `CF_DIB`。
-unsafe fn read_image() -> Result<Vec<u8>, String> {
     if let Some(format) = png_format()
         && let Ok(handle) = unsafe { GetClipboardData(format) }
+        && let Ok(bytes) = unsafe { with_global_bytes(handle, |slice| Ok(slice.to_vec())) }
+        && !bytes.is_empty()
     {
-        let bytes = unsafe { read_global_bytes(handle) }?;
-        if !bytes.is_empty() {
-            return Ok(bytes);
+        return Ok(RawClipboard::Png(bytes));
+    }
+
+    if let Ok(handle) = unsafe { GetClipboardData(CF_DIB.0 as u32) } {
+        match unsafe { with_global_bytes(handle, dib_to_rgba) } {
+            Ok((width, height, rgba)) => {
+                return Ok(RawClipboard::Dib {
+                    width,
+                    height,
+                    rgba,
+                });
+            }
+            Err(err) if err == "图片过大" || err == "位图过大" => return Err(err),
+            Err(_) => {}
         }
     }
-    let handle =
-        unsafe { GetClipboardData(CF_DIB.0 as u32) }.map_err(|e| format!("没有图片数据：{e}"))?;
-    let bytes = unsafe { read_global_bytes(handle) }?;
-    let (width, height, rgba) = dib_to_rgba(&bytes)?;
-    encode_png(&rgba, width, height).map_err(|e| format!("图片转 PNG 失败：{e}"))
+
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_ok() {
+        let text = unsafe { read_open_clipboard() }?;
+        if !text.is_empty() {
+            return Ok(RawClipboard::Text(text));
+        }
+    }
+    Ok(RawClipboard::Empty)
 }
 
-unsafe fn read_global_bytes(handle: HANDLE) -> Result<Vec<u8>, String> {
+/// 在 `GlobalLock` 锁定的系统共享内存切片上直接执行解析闭包，避免整块 `to_vec()` 中间拷贝。
+unsafe fn with_global_bytes<T>(
+    handle: HANDLE,
+    f: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
     let hglobal = HGLOBAL(handle.0);
     let size = unsafe { GlobalSize(hglobal) };
     if size == 0 {
-        return Ok(Vec::new());
+        return f(&[]);
     }
     let pointer = unsafe { GlobalLock(hglobal) };
     if pointer.is_null() {
         return Err("GlobalLock 失败".into());
     }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec();
+    let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) };
+    let result = f(bytes);
     let _ = unsafe { GlobalUnlock(hglobal) };
-    Ok(bytes)
-}
-
-/// 把文件列表（CF_HDROP）解析成路径列表。
-unsafe fn read_hdrop_paths(handle: HANDLE) -> Result<Vec<String>, String> {
-    let bytes = unsafe { read_global_bytes(handle) }?;
-    Ok(parse_hdrop(&bytes).unwrap_or_default())
+    result
 }
 
 /// `DROPFILES` 结构：4 字节偏移 + 8 字节 POINT + fNC + 宽字符标记，共 20 字节。
@@ -350,7 +400,6 @@ struct DropFiles {
 }
 
 /// 解析 `DROPFILES` 内存块，返回文件路径列表；异常数据返回 `None`。
-/// 列表以双空终止符结束，支持宽字符（资源管理器）与 ANSI 编码。
 fn parse_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
     const HEADER: usize = std::mem::size_of::<DropFiles>();
     if bytes.len() < HEADER {
@@ -362,7 +411,6 @@ fn parse_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
         return None;
     }
     let list = &bytes[p_files..];
-    // 部分应用写 UTF-16 路径却不设 f_wide，标记不可靠时按字节特征判断。
     let wide = f_wide != 0 || sniff_wide(list);
     let mut paths = Vec::new();
     if wide {
@@ -370,7 +418,6 @@ fn parse_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
         for chunk in list.chunks_exact(2) {
             let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
             if unit == 0 {
-                // 双空终止符：连续两个 0 表示列表结束。
                 if current.is_empty() {
                     break;
                 }
@@ -397,8 +444,6 @@ fn parse_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
     if paths.is_empty() { None } else { Some(paths) }
 }
 
-/// UTF-16 编码的 ASCII 字符高位字节为 0。前 8 对字节高位全 0 且低位有非 0
-/// 时判定为 UTF-16；真正的 ANSI 路径（含 GBK 中文）高位字节不会全 0。
 fn sniff_wide(list: &[u8]) -> bool {
     let mut pairs = 0;
     let mut nonzero_low = false;
@@ -414,8 +459,7 @@ fn sniff_wide(list: &[u8]) -> bool {
     pairs > 0 && nonzero_low
 }
 
-/// 将 `CF_DIB` 位图解析成 8 位 RGBA（自上而下）。支持 BI_RGB 的 8/24/32 位
-/// 以及 32 位 BI_BITFIELDS；其他压缩方式返回错误，由调用方按无内容处理。
+/// 将 `CF_DIB` 位图直接从锁定切片解析成 8 位 RGBA（自上而下）。
 fn dib_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     const HEADER: usize = 40;
     if bytes.len() < HEADER {
@@ -442,11 +486,11 @@ fn dib_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         return Err("位图尺寸无效".into());
     }
     let width = width as u32;
+    let bottom_up = height > 0;
     let height = height.unsigned_abs();
     if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
         return Err("图片过大".into());
     }
-    let bottom_up = height > 0;
 
     let palette_len = if bit_count <= 8 {
         let entries = if colors_used == 0 {
@@ -474,6 +518,7 @@ fn dib_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let palette = &bytes[palette_offset..pixels_offset];
 
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    let mut any_nonzero_alpha = false;
     for y in 0..height as usize {
         let source_y = if bottom_up {
             height as usize - 1 - y
@@ -503,16 +548,18 @@ fn dib_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
                 }
                 _ => {
                     let at = row + x * 4;
+                    let a = bytes[at + 3];
                     rgba[target] = bytes[at + 2];
                     rgba[target + 1] = bytes[at + 1];
                     rgba[target + 2] = bytes[at];
-                    rgba[target + 3] = bytes[at + 3];
+                    rgba[target + 3] = a;
+                    any_nonzero_alpha |= a != 0;
                 }
             }
         }
     }
     // 很多程序写 32 位 BI_RGB 时不填 alpha，全 0 时按不透明处理。
-    if bit_count == 32 && rgba.iter().skip(3).step_by(4).all(|alpha| *alpha == 0) {
+    if bit_count == 32 && !any_nonzero_alpha {
         rgba.iter_mut()
             .skip(3)
             .step_by(4)
@@ -557,8 +604,7 @@ pub fn write_text(text: &str) -> Result<u32, String> {
     write_formats(&[(CF_UNICODETEXT.0 as u32, utf16_bytes(text))])
 }
 
-/// 把文件列表写回剪贴板：`CF_HDROP` 让资源管理器能再次粘贴真实文件/文件夹，
-/// 同时附带路径文本，便于粘贴到文本编辑器。
+/// 把文件列表写回剪贴板：`CF_HDROP` + `CF_UNICODETEXT`。
 pub fn write_files(paths: &[String]) -> Result<u32, String> {
     if paths.is_empty() {
         return Err("没有可写回的文件".into());
@@ -568,11 +614,12 @@ pub fn write_files(paths: &[String]) -> Result<u32, String> {
     write_formats(&[(CF_HDROP.0 as u32, drop), (CF_UNICODETEXT.0 as u32, text)])
 }
 
-/// 把 PNG 图片写回剪贴板：同时提供 `CF_DIB` 和 `PNG`，兼容位图与图片应用。
+/// 把 PNG 图片写回剪贴板：生成 `CF_DIB` 后立即释放中间 RGBA 位图，降低写回峰值。
 pub fn write_image(png: &[u8]) -> Result<u32, String> {
     let bitmap = cpui::Bitmap::from_png(png).map_err(|err| format!("无法读取图片：{err}"))?;
     let (width, height) = bitmap.size();
     let dib = rgba_to_dib(bitmap.rgba(), width, height);
+    drop(bitmap);
     let mut formats = vec![(CF_DIB.0 as u32, dib)];
     if let Some(format) = png_format() {
         formats.push((format, png.to_vec()));
@@ -581,9 +628,12 @@ pub fn write_image(png: &[u8]) -> Result<u32, String> {
 }
 
 fn utf16_bytes(text: &str) -> Vec<u8> {
-    let mut units: Vec<u16> = text.encode_utf16().collect();
-    units.push(0);
-    units.iter().flat_map(|unit| unit.to_le_bytes()).collect()
+    let mut bytes = Vec::with_capacity(text.len().saturating_mul(2) + 2);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&[0, 0]);
+    bytes
 }
 
 /// 构造 `CF_HDROP` 的 DROPFILES 内存块：20 字节头 + UTF-16 路径列表 + 双空终止。
@@ -591,7 +641,6 @@ fn build_hdrop(paths: &[String]) -> Vec<u8> {
     const HEADER: usize = std::mem::size_of::<DropFiles>();
     let mut bytes = vec![0u8; HEADER];
     bytes[0..4].copy_from_slice(&(HEADER as u32).to_le_bytes());
-    // fNC = 0；fWide = 1，资源管理器按 UTF-16 读取。
     bytes[16..20].copy_from_slice(&1i32.to_le_bytes());
     for path in paths {
         for unit in path.encode_utf16() {
@@ -603,7 +652,7 @@ fn build_hdrop(paths: &[String]) -> Vec<u8> {
     bytes
 }
 
-/// 依次写入多种格式，返回关闭剪贴板后的序列号。失败时尽量释放未转移的内存。
+/// 依次写入多种格式，返回关闭剪贴板后的序列号。
 fn write_formats(formats: &[(u32, Vec<u8>)]) -> Result<u32, String> {
     unsafe {
         if let Err(err) = OpenClipboard(None) {
@@ -614,7 +663,6 @@ fn write_formats(formats: &[(u32, Vec<u8>)]) -> Result<u32, String> {
             for (format, bytes) in formats {
                 set_clipboard_bytes(*format, bytes)?;
             }
-            // Windows 可能在关闭剪贴板时才更新序列号。
             Ok(GetClipboardSequenceNumber())
         })();
         let _ = CloseClipboard();
@@ -659,7 +707,6 @@ mod tests {
         );
     }
 
-    /// 构造 DROPFILES 内存块：20 字节头 + 双空终止的路径列表。
     fn hdrop_bytes(paths: &[&str], wide: bool) -> Vec<u8> {
         let mut bytes = vec![0u8; HEADER_SIZE];
         bytes[0..4].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
@@ -708,15 +755,12 @@ mod tests {
 
     #[test]
     fn wide_data_without_flag_is_detected() {
-        // 部分应用写 UTF-16 路径却不设 f_wide，此时按字节特征仍应解析出
-        // 完整路径，而不是把宽字节拆成单字符（界面表现为字距异常和乱码）。
         let mut bytes = hdrop_bytes(&[r"F:\code\vibecoding\剪切板\target"], true);
         bytes[16..20].copy_from_slice(&0i32.to_le_bytes());
         assert_eq!(
             parse_hdrop(&bytes),
             Some(vec![r"F:\code\vibecoding\剪切板\target".to_string()])
         );
-        // 真正的 ANSI 路径不受探测影响。
         let ansi = hdrop_bytes(&[r"C:\folder"], false);
         assert_eq!(parse_hdrop(&ansi), Some(vec![r"C:\folder".to_string()]));
     }
@@ -724,11 +768,8 @@ mod tests {
     #[test]
     fn malformed_hdrop_is_rejected() {
         assert_eq!(parse_hdrop(&[]), None);
-        // 空路径列表没有可记录内容。
         assert_eq!(parse_hdrop(&hdrop_bytes(&[], true)), None);
-        // 不足一个头部。
         assert_eq!(parse_hdrop(&vec![0u8; HEADER_SIZE - 1]), None);
-        // p_files 指向头部内或越过末尾。
         let mut bad = hdrop_bytes(&[r"C:\x"], true);
         bad[0..4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(parse_hdrop(&bad), None);
@@ -737,7 +778,6 @@ mod tests {
         assert_eq!(parse_hdrop(&bad), None);
     }
 
-    /// 构造 2×2、32 位、自下而上的 BI_RGB 位图。
     fn dib_2x2() -> Vec<u8> {
         let mut bytes = vec![0u8; 40];
         bytes[0..4].copy_from_slice(&40u32.to_le_bytes());
@@ -745,9 +785,7 @@ mod tests {
         bytes[8..12].copy_from_slice(&2i32.to_le_bytes());
         bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
         bytes[14..16].copy_from_slice(&32u16.to_le_bytes());
-        // 第一行（内存里的第一行是图片最下面一行）：红、绿。
         bytes.extend_from_slice(&[0, 0, 255, 255, 0, 255, 0, 255]);
-        // 第二行：蓝、白。
         bytes.extend_from_slice(&[255, 0, 0, 255, 255, 255, 255, 255]);
         bytes
     }
@@ -756,7 +794,6 @@ mod tests {
     fn dib_is_flipped_and_converted_to_rgba() {
         let (width, height, rgba) = dib_to_rgba(&dib_2x2()).unwrap();
         assert_eq!((width, height), (2, 2));
-        // 图片第一行应是内存里最后写入的蓝、白。
         assert_eq!(&rgba[0..8], &[0, 0, 255, 255, 255, 255, 255, 255]);
         assert_eq!(&rgba[8..16], &[255, 0, 0, 255, 0, 255, 0, 255]);
     }
@@ -785,14 +822,11 @@ mod tests {
     #[test]
     fn unsupported_dib_is_rejected() {
         let mut bytes = dib_2x2();
-        // 16 位色深。
         bytes[14..16].copy_from_slice(&16u16.to_le_bytes());
         assert!(dib_to_rgba(&bytes).is_err());
-        // RLE 压缩。
         bytes[14..16].copy_from_slice(&24u16.to_le_bytes());
         bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
         assert!(dib_to_rgba(&bytes).is_err());
-        // 截断的数据。
         assert!(dib_to_rgba(&bytes[..30]).is_err());
     }
 }

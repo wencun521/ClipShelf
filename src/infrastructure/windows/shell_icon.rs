@@ -37,6 +37,16 @@ pub fn for_path(path: &Path) -> Option<Bitmap> {
     icon
 }
 
+/// 窗口收起到托盘时释放所有已缓存的 Shell 文件/应用图标位图。
+pub fn clear_cache() {
+    if let Some(cache) = ICONS.get()
+        && let Ok(mut icons) = cache.lock()
+    {
+        icons.clear();
+        icons.shrink_to_fit();
+    }
+}
+
 fn load(path: &Path) -> Option<Bitmap> {
     let path = path.to_str()?;
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();

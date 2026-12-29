@@ -7,6 +7,7 @@ edition = "2024"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 cpui = "0.4.3"
 cpui-desktop = "0.3.0"
+mimalloc = { version = "0.1", default-features = false }
 png = "0.18"
 tempfile = "3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }

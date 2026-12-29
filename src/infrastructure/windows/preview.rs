@@ -12,7 +12,7 @@ use crate::domain::{HistoryItem, ItemKind};
 use crate::infrastructure::image::looks_like_image;
 
 // 与 Session::upsert 生成文件缩略图时选择的路径保持一致。
-fn image_path(content: &str) -> Option<&Path> {
+pub fn first_image_path(content: &str) -> Option<&Path> {
     content
         .split("\r\n")
         .map(Path::new)
@@ -22,7 +22,7 @@ fn image_path(content: &str) -> Option<&Path> {
 pub fn available(item: &HistoryItem) -> bool {
     match item.kind {
         ItemKind::Image => true,
-        ItemKind::Files => image_path(&item.content).is_some(),
+        ItemKind::Files => first_image_path(&item.content).is_some(),
         ItemKind::Text => false,
     }
 }
@@ -65,7 +65,7 @@ impl PreviewFiles {
         png: Option<&[u8]>,
     ) -> Result<&'a Path, String> {
         if kind == ItemKind::Files
-            && let Some(path) = image_path(content)
+            && let Some(path) = first_image_path(content)
             && path.is_absolute()
             && path.is_file()
         {
@@ -97,9 +97,9 @@ mod tests {
     fn image_files_match_the_first_image_in_a_selection() {
         for name in ["954618.png", "头像.jpg", "照片.JPEG"] {
             let paths = format!("说明.txt\r\n{name}\r\n第二张.png");
-            assert_eq!(image_path(&paths), Some(Path::new(name)));
+            assert_eq!(first_image_path(&paths), Some(Path::new(name)));
         }
-        assert_eq!(image_path("目录\r\n照片.png.exe"), None);
+        assert_eq!(first_image_path("目录\r\n照片.png.exe"), None);
     }
 
     #[test]

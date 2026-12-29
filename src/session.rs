@@ -1,4 +1,4 @@
-//! 控制台会话：把用户命令翻译成存储线程命令，并维护写回抑制状态。
+//! 会话层：把用户操作与剪贴板事件翻译成存储线程命令，并维护写回抑制状态。
 
 use std::error::Error;
 use std::io::{self, Write};
@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 
 use chrono::Datelike;
+use cpui::Bitmap;
 
 use crate::domain::service::{FILES_DOMAIN, IMAGE_DOMAIN, bytes_hash, content_hash, files_content};
-use crate::domain::{ClipboardCapture, HistoryItem, ItemKind};
-use crate::infrastructure::database::{
-    Command, ImagePayload, NewItem, PreparedRestore, Reply, Scope, Stats,
+use crate::domain::{
+    ClipboardCapture, DETAIL_MAX_CHARS, DetailItem, HistoryItem, HistorySummary, ItemKind,
 };
+use crate::infrastructure::database::{Command, PreparedRestore, Reply, Scope, Stats};
 use crate::infrastructure::image;
+use crate::infrastructure::windows::preview;
 
 /// 应用自己写回剪贴板后，记录预期的序列号和内容哈希，用于抑制内部通知。
 #[derive(Debug)]
@@ -42,50 +44,21 @@ impl Session {
         reply_rx.recv().map_err(|_| "存储线程无响应".to_string())
     }
 
-    /// 把一次剪贴板内容写入历史。图片先转成原图 + 缩略图两份 PNG；
-    /// 复制文件时如果里面有图片，也会读取一张作为列表预览。
+    /// 把一次剪贴板捕获所有权直接移交给存储线程（零 `.clone()`），
+    /// 在后台线程完成排除应用判定、哈希去重与 WIC 流式缩略图提取。
     pub fn upsert(
         &self,
-        capture: &ClipboardCapture,
+        capture: ClipboardCapture,
         source_exe: Option<String>,
     ) -> Result<Reply, String> {
-        let item = match capture {
-            ClipboardCapture::Text(text) => NewItem::Text(text.clone()),
-            ClipboardCapture::Files(paths) => {
-                let preview = paths
-                    .iter()
-                    .map(Path::new)
-                    .find(|path| image::looks_like_image(path))
-                    .and_then(|path| image::prepare_file(path).ok())
-                    .map(|prepared| ImagePayload {
-                        png: prepared.png,
-                        thumbnail: prepared.thumbnail,
-                        width: prepared.width,
-                        height: prepared.height,
-                    });
-                NewItem::Files {
-                    paths: paths.clone(),
-                    preview,
-                    byte_size: total_file_size(paths),
-                }
-            }
-            ClipboardCapture::Image(png) => {
-                let prepared = image::prepare(png.clone())?;
-                NewItem::Image(ImagePayload {
-                    png: prepared.png,
-                    thumbnail: prepared.thumbnail,
-                    width: prepared.width,
-                    height: prepared.height,
-                })
-            }
-        };
-        self.call(|reply| Command::Upsert {
-            item,
+        self.call(|reply| Command::Capture {
+            capture,
             source_exe,
             reply,
         })
     }
 
+    /// 单条完整读取（含完整冷表文本或原图 PNG），仅供写回剪贴板、另存为或外部预览使用。
     pub fn get(&self, id: i64) -> Result<Option<HistoryItem>, String> {
         match self.call(|reply| Command::Get { id, reply })? {
             Reply::Item(item) => Ok(item),
@@ -94,12 +67,50 @@ impl Session {
         }
     }
 
+    /// 打开详情抽屉专用：大文本在 SQLite 侧截断为 `DETAIL_MAX_CHARS`，
+    /// 图片按视口上限通过 WIC 缩放解码为 `Bitmap` 后立即释放原始 PNG 字节。
+    pub fn get_detail(&self, id: i64) -> Result<Option<(DetailItem, Option<Bitmap>)>, String> {
+        let payload = match self.call(|reply| Command::GetDetail {
+            id,
+            max_chars: DETAIL_MAX_CHARS,
+            reply,
+        })? {
+            Reply::Detail(detail) => detail,
+            Reply::Error(err) => return Err(err),
+            _ => return Err("意外的存储回复".into()),
+        };
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let bitmap = match payload.item.kind {
+            ItemKind::Image => payload
+                .image_png
+                .as_deref()
+                .or(payload.thumb_png.as_deref())
+                .and_then(|png| image::decode_detail_bytes(png, image::DETAIL_IMAGE_MAX)),
+            ItemKind::Files => preview::first_image_path(&payload.item.content)
+                .filter(|path| path.is_absolute() && path.is_file())
+                .and_then(|path| image::decode_detail_file(path, image::DETAIL_FILE_IMAGE_MAX))
+                .or_else(|| {
+                    payload
+                        .image_png
+                        .as_deref()
+                        .or(payload.thumb_png.as_deref())
+                        .and_then(|png| {
+                            image::decode_detail_bytes(png, image::DETAIL_FILE_IMAGE_MAX)
+                        })
+                }),
+            ItemKind::Text => None,
+        };
+        Ok(Some((payload.item, bitmap)))
+    }
+
     pub fn list(
         &self,
         offset: u32,
         limit: u32,
         scope: Scope,
-    ) -> Result<(Vec<HistoryItem>, i64), String> {
+    ) -> Result<(Vec<HistorySummary>, i64), String> {
         match self.call(|reply| Command::List {
             offset,
             limit,
@@ -118,7 +129,7 @@ impl Session {
         offset: u32,
         limit: u32,
         scope: Scope,
-    ) -> Result<(Vec<HistoryItem>, i64), String> {
+    ) -> Result<(Vec<HistorySummary>, i64), String> {
         match self.call(|reply| Command::Search {
             query: query.to_string(),
             offset,
@@ -297,6 +308,11 @@ impl Session {
         }
     }
 
+    /// 异步通知存储线程收缩空闲页缓存与推进被动 WAL 检查点，不阻塞 UI 线程。
+    pub fn shrink_memory(&self) {
+        let _ = self.commands.send(Command::ShrinkMemory);
+    }
+
     /// 按记录类型写回剪贴板，并登记抑制信息：序列号 + 内容哈希，双重兜底。
     pub fn write_back(&mut self, item: &HistoryItem) -> Result<u32, String> {
         let (sequence, signature) = match item.kind {
@@ -469,21 +485,11 @@ fn parse_id(raw: Option<&str>) -> Option<i64> {
     raw?.trim_start_matches('#').parse().ok()
 }
 
-/// 文件记录的总字节数；目录本身按 0 计，不递归统计内容。
-fn total_file_size(paths: &[String]) -> u64 {
-    paths
-        .iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| metadata.len())
-        .sum()
-}
-
 fn parse_limit(raw: Option<&str>) -> Option<u32> {
     raw?.parse().ok()
 }
 
-pub fn print_items(items: &[HistoryItem]) {
+pub fn print_items(items: &[HistorySummary]) {
     if items.is_empty() {
         println!("（没有记录）");
         return;
@@ -499,19 +505,19 @@ pub fn print_items(items: &[HistoryItem]) {
             if item.is_pinned { "📌" } else { "" },
             format!("{}×", item.copy_count),
             fmt_time(item.last_copied_at),
-            item.preview(60)
+            item.preview_truncated(60)
         );
     }
 }
 
-pub fn print_item(is_new: bool, item: &HistoryItem) {
+pub fn print_item(is_new: bool, item: &HistorySummary) {
     println!(
         "[{} #{}] {}× {}  {}",
         if is_new { "新增" } else { "更新" },
         item.id,
         item.copy_count,
         fmt_time(item.last_copied_at),
-        item.preview(60)
+        item.preview_truncated(60)
     );
 }
 
