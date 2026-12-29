@@ -34,9 +34,10 @@ impl HistoryApp {
             Ok(request) => {
                 self.pending_paste = Some(request);
                 self.paste_keeps_open = keep_open;
-                self.dismiss_detail();
-                if !keep_open {
-                    ui.hide_window();
+                if keep_open {
+                    self.dismiss_detail();
+                } else {
+                    self.hide_to_tray();
                 }
             }
             Err(reason) => self.status = reason.into(),
@@ -92,8 +93,7 @@ impl HistoryApp {
                     Ok(_) => {
                         self.paste_keeps_open = false;
                         self.status = "已复制到剪贴板".into();
-                        self.dismiss_detail();
-                        ui.hide_window();
+                        self.hide_to_tray();
                     }
                     Err(err) => self.status = format!("写回失败：{err}"),
                 }
@@ -149,8 +149,7 @@ impl HistoryApp {
                         } else {
                             "已复制路径".into()
                         };
-                        self.dismiss_detail();
-                        ui.hide_window();
+                        self.hide_to_tray();
                     }
                     Err(err) => self.status = format!("写回失败：{err}"),
                 }

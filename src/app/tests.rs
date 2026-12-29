@@ -58,7 +58,8 @@ fn check_hide_on_blur(app: &mut HistoryApp) {
     let mut target = cpui::Offscreen::new(440.0, 640.0, 1.0).unwrap();
     let mut hides = |app: &mut HistoryApp, focused| {
         context.set_window_focused(focused);
-        context.frame(&mut target, app).hide_window
+        context.frame(&mut target, app);
+        std::mem::take(&mut app.hide_requested)
     };
 
     assert!(!hides(app, true));

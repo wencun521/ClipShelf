@@ -253,7 +253,7 @@ impl HistoryApp {
             && self.menu_row_id.is_none();
         let escape = selecting && ui.take_key(Key::Escape);
         if escape {
-            ui.hide_window();
+            self.hide_to_tray();
         }
         if selecting && !escape && !self.items.is_empty() {
             let command = ui.input().command;

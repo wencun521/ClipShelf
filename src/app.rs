@@ -1012,9 +1012,7 @@ impl App for HistoryApp {
             let settings_open = ui.is_window_open(Window::named(SETTINGS_WINDOW));
             self.finish_image_save(ui);
             if self.hide_on_blur && lost_focus && !saving_image && !settings_open {
-                self.keyboard_paste = None;
-                self.dismiss_detail();
-                ui.hide_window();
+                self.hide_to_tray();
             }
             if self.repaint_after_show > 1 {
                 self.repaint_after_show -= 1;
